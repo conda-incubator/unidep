@@ -23,6 +23,7 @@ from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
 
 from unidep._conflicts import extract_version_operator
+from unidep._env_vars import parse_env_vars
 from unidep._version import __version__
 from unidep.platform_definitions import Platform, Spec, platforms_from_selector
 from unidep.utils import (
@@ -43,6 +44,8 @@ from unidep.utils import (
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
     from typing import Literal
+
+    from unidep._env_vars import EnvVarCommand
 
 
 if sys.version_info >= (3, 11):
@@ -250,6 +253,22 @@ def _collect_pip_indices(data: dict[str, Any]) -> list[str]:
     return indices
 
 
+def _merge_env_vars(
+    raw: object,
+    *,
+    source: Path,
+    merged: dict[str, tuple[EnvVarCommand, Path]],
+) -> None:
+    for name, spec in parse_env_vars(raw, source=source).items():
+        previous, previous_source = merged.setdefault(name, (spec, source))
+        if spec != previous:
+            msg = (
+                f"Conflicting `env_vars` definitions for {name} in "
+                f"`{previous_source}` and `{source}`."
+            )
+            raise ValueError(msg)
+
+
 def _require_config_type(value: object, expected: type, field: str, path: Path) -> None:
     if not isinstance(value, expected):
         msg = f"{field} in `{path}` must be a {expected.__name__.lower()}."
@@ -281,6 +300,7 @@ def _normalize_config(data: object, path: Path) -> dict[str, Any]:
     allowed_keys = {
         "channels",
         "dependencies",
+        "env_vars",
         "includes",
         "local_dependencies",
         "name",
@@ -306,6 +326,10 @@ def _normalize_config(data: object, path: Path) -> dict[str, Any]:
             f"Valid keys: {', '.join(documented_keys)}."
         )
         raise ValueError(msg)
+    if normalized.get("env_vars") is None:
+        normalized.pop("env_vars", None)
+    else:
+        parse_env_vars(normalized["env_vars"], source=path)
     return normalized
 
 
@@ -730,7 +754,7 @@ def parse_requirements(
         traversed.
 
     """
-    return _parse_requirements_internal(
+    parsed, _ = _parse_requirements_with_env_vars(
         *paths,
         ignore_pins=ignore_pins,
         overwrite_pins=overwrite_pins,
@@ -739,9 +763,10 @@ def parse_requirements(
         extras=extras,
         include_local_dependencies=include_local_dependencies,
     )
+    return parsed
 
 
-def _parse_requirements_internal(
+def _parse_requirements_with_env_vars(
     *paths: Path,
     ignore_pins: list[str] | None = None,
     overwrite_pins: list[str] | None = None,
@@ -752,7 +777,8 @@ def _parse_requirements_internal(
     root_local_dependencies: dict[str | None, list[LocalDependency]] | None = None,
     overrides: dict[Path, LocalDependency] | None = None,
     identifiers: Iterator[int] | None = None,
-) -> ParsedRequirements:
+) -> tuple[ParsedRequirements, dict[str, EnvVarCommand]]:
+    """Parse the requirements and collect credential commands from the same files."""
     paths_with_extras = _to_path_with_extras(paths, extras)
     ignore_pins = ignore_pins or []
     skip_dependencies = skip_dependencies or []
@@ -785,6 +811,7 @@ def _parse_requirements_internal(
     optional_dependency_entries: dict[str, list[DependencyEntry]] = defaultdict(list)
     channels: set[str] = set()
     pip_indices: list[str] = []  # Preserve order, first is primary
+    env_var_specs: dict[str, tuple[EnvVarCommand, Path]] = {}
     platforms: set[Platform] = set()
 
     if identifiers is None:
@@ -796,6 +823,11 @@ def _parse_requirements_internal(
             for index in _collect_pip_indices(data):
                 if index not in pip_indices:
                     pip_indices.append(index)
+            _merge_env_vars(
+                data.get("env_vars", {}),
+                source=loaded.path,
+                merged=env_var_specs,
+            )
             platforms.update(data.get("platforms", []))
         for group, deps in _requirement_sequences(loaded):
             target_specs = requirements
@@ -823,7 +855,7 @@ def _parse_requirements_internal(
                 local_dependency_chain=loaded.local_dependency_chain,
             )
 
-    return ParsedRequirements(
+    parsed = ParsedRequirements(
         sorted(channels),
         sorted(platforms),
         dict(requirements),
@@ -832,6 +864,7 @@ def _parse_requirements_internal(
         defaultdict_to_dict(optional_dependency_entries),
         tuple(pip_indices),
     )
+    return parsed, {name: spec for name, (spec, _) in env_var_specs.items()}
 
 
 def _requirement_sequences(

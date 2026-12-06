@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, NamedTuple
 from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Container, Iterable, Mapping, Sequence
     from pathlib import Path
 
 
@@ -52,20 +52,32 @@ class PipIndexArguments(NamedTuple):
     display: list[str]
 
 
+def _placeholder_name(match: re.Match[str]) -> str:
+    return match["braced"] or match["plain"]
+
+
+def pip_index_env_var_names(pip_indices: Iterable[str]) -> tuple[str, ...]:
+    """Return the unique variable names referenced by pip index URLs."""
+    names = {
+        _placeholder_name(match)
+        for index in pip_indices
+        for match in _ENV_VAR_PATTERN.finditer(index)
+    }
+    return tuple(sorted(names))
+
+
 def _validate_pip_indices_env_vars(
     pip_indices: Sequence[str],
     *,
     dry_run: bool = False,
+    provided_names: Container[str] = (),
 ) -> bool:
-    """Validate that all env vars referenced by pip index URLs are set."""
-    missing_names = sorted(
-        {
-            match.group("braced") or match.group("plain")
-            for index in pip_indices
-            for match in _ENV_VAR_PATTERN.finditer(index)
-            if (match.group("braced") or match.group("plain")) not in os.environ
-        },
-    )
+    """Validate ambient variables, allowing names supplied by commands or overrides."""
+    missing_names = [
+        name
+        for name in pip_index_env_var_names(pip_indices)
+        if name not in os.environ and name not in provided_names
+    ]
     if not missing_names:
         return True
     names = ", ".join(missing_names)
@@ -77,17 +89,6 @@ def _validate_pip_indices_env_vars(
         raise MissingPipIndexEnvironmentVariablesError(msg)
     print(f"Dry run: {msg}", file=sys.stderr)
     return False
-
-
-def _expand_pip_indices_for_installer(
-    pip_indices: Sequence[str],
-    *,
-    dry_run: bool,
-) -> tuple[str, ...]:
-    """Expand index env vars for installation, allowing placeholders in previews."""
-    if not _validate_pip_indices_env_vars(pip_indices, dry_run=dry_run):
-        return tuple(pip_indices)
-    return tuple(os.path.expandvars(index) for index in pip_indices)
 
 
 def normalize_pip_indices(pip_indices: Sequence[str] | None) -> tuple[str, ...]:
@@ -106,14 +107,37 @@ def _format_pip_index_arguments(pip_indices: Sequence[str]) -> list[str]:
     return args
 
 
+def _expand_ambient_index(url: str, overrides: Mapping[str, str]) -> str:
+    """Use native expansion only on original text, never on an override value."""
+    if not overrides:
+        return os.path.expandvars(url)
+    parts = []
+    start = 0
+    for match in _ENV_VAR_PATTERN.finditer(url):
+        if (name := _placeholder_name(match)) in overrides:
+            parts.append(os.path.expandvars(url[start : match.start()]))
+            parts.append(overrides[name])
+            start = match.end()
+    parts.append(os.path.expandvars(url[start:]))
+    return "".join(parts)
+
+
 def build_pip_index_arguments(
     pip_indices: Sequence[str],
     *,
     dry_run: bool = False,
+    env_overrides: Mapping[str, str] | None = None,
 ) -> list[str]:
-    """Build pip/uv index arguments from the configured URLs."""
+    """Build installer arguments with native expansion and literal overrides."""
+    overrides = env_overrides or {}
+    if not _validate_pip_indices_env_vars(
+        pip_indices,
+        dry_run=dry_run,
+        provided_names=overrides,
+    ):
+        return _format_pip_index_arguments(pip_indices)
     return _format_pip_index_arguments(
-        _expand_pip_indices_for_installer(pip_indices, dry_run=dry_run),
+        [_expand_ambient_index(url, overrides) for url in pip_indices],
     )
 
 
@@ -121,13 +145,15 @@ def prepare_pip_index_arguments(
     pip_indices: Sequence[str],
     *,
     dry_run: bool = False,
+    env_overrides: Mapping[str, str] | None = None,
 ) -> PipIndexArguments:
     """Keep expanded credentials out of the display argv, even in URL paths."""
-    display_args = _format_pip_index_arguments(pip_indices)
-    if dry_run:
-        _validate_pip_indices_env_vars(pip_indices, dry_run=True)
-        return PipIndexArguments([], display_args)
-    return PipIndexArguments(build_pip_index_arguments(pip_indices), display_args)
+    return PipIndexArguments(
+        []
+        if dry_run
+        else build_pip_index_arguments(pip_indices, env_overrides=env_overrides),
+        _format_pip_index_arguments(pip_indices),
+    )
 
 
 def _redact_userinfo(authority: str) -> str:
@@ -181,12 +207,6 @@ def format_command_for_display(command: Sequence[str | Path]) -> str:
     return " ".join(_redact_url_credentials(str(part)) for part in command)
 
 
-def redact_command_for_exception(command: object) -> object:
-    """Redact URL credentials from a subprocess exception command."""
-    if isinstance(command, str):
-        return _redact_embedded_urls(command)
-    if isinstance(command, list):
-        return [_redact_url_credentials(str(part)) for part in command]
-    if isinstance(command, tuple):
-        return tuple(_redact_url_credentials(str(part)) for part in command)
-    return command
+def redact_command_for_exception(command: Sequence[str]) -> list[str]:
+    """Redact URL credentials from subprocess argv for an exception."""
+    return [_redact_url_credentials(part) for part in command]

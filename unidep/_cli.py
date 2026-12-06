@@ -32,15 +32,18 @@ from unidep._conda_lock import conda_lock_command
 from unidep._dependencies_parsing import (
     DependencyEntry,
     _load,
+    _parse_requirements_with_env_vars,
     find_requirements_files,
     parse_local_dependencies,
     parse_requirements,
 )
 from unidep._doctor import run_doctor_command
+from unidep._env_vars import EnvVarCommandError, resolve_env_vars
 from unidep._pip_indices import (
     MissingPipIndexEnvironmentVariablesError,
     _validate_pip_indices_env_vars,
     format_command_for_display,
+    pip_index_env_var_names,
     prepare_pip_index_arguments,
     redact_command_for_exception,
 )
@@ -319,6 +322,12 @@ def _add_common_args(  # noqa: PLR0912, C901
             action="store_true",
             help="Only print the commands that would be run",
         )
+    if "no-env-commands" in options:
+        sub_parser.add_argument(
+            "--no-env-commands",
+            action="store_true",
+            help="Do not run configured commands for pip index credentials",
+        )
     if "ignore-pin" in options:
         sub_parser.add_argument(
             "--ignore-pin",
@@ -490,6 +499,7 @@ def _parse_args() -> argparse.Namespace:  # noqa: PLR0915
             "conda-env",
             "conda-lock-file",
             "dry-run",
+            "no-env-commands",
             "editable",
             "skip-local",
             "skip-pip",
@@ -532,6 +542,7 @@ def _parse_args() -> argparse.Namespace:  # noqa: PLR0915
             "conda-env",
             "conda-lock-file",
             "dry-run",
+            "no-env-commands",
             "editable",
             "depth",
             "directory",
@@ -1169,11 +1180,15 @@ def _run_pip_install(
     print_command(label, format_command_for_display(display_command))
     if dry_run:
         return
-    try:
-        subprocess.run([*installer, *index_args.installer, *arguments], check=True)
-    except subprocess.CalledProcessError as exc:
-        exc.cmd = redact_command_for_exception(display_command)
-        raise
+    result = subprocess.run(
+        [*installer, *index_args.installer, *arguments],
+        check=False,
+    )
+    if result.returncode:
+        raise subprocess.CalledProcessError(
+            result.returncode,
+            redact_command_for_exception(display_command),
+        )
 
 
 def _pip_install_local_arguments(
@@ -1304,12 +1319,13 @@ def _install_command(  # noqa: PLR0912, PLR0915
     overwrite_pins: list[str] | None = None,
     skip_dependencies: list[str] | None = None,
     no_uv: bool = True,
+    no_env_commands: bool = False,
     verbose: bool = False,
 ) -> None:
     """Install the dependencies of a single `requirements.yaml` or `pyproject.toml` file."""  # noqa: E501
     start_time = time.time()
     paths_with_extras = [parse_folder_or_filename(f) for f in files]
-    requirements = parse_requirements(
+    requirements, env_vars = _parse_requirements_with_env_vars(
         *[f.path for f in paths_with_extras],
         ignore_pins=ignore_pins,
         overwrite_pins=overwrite_pins,
@@ -1343,10 +1359,30 @@ def _install_command(  # noqa: PLR0912, PLR0915
         )
     install_pip_dependencies = bool(env_spec.pip) and not skip_pip
     needs_python = install_pip_dependencies or bool(local_paths.all_paths)
-    index_args = prepare_pip_index_arguments(
-        env_spec.pip_indices if needs_python else (),
-        dry_run=dry_run,
+    active_indices = env_spec.pip_indices if needs_python else ()
+    index_commands = (
+        {
+            name: env_vars[name]
+            for name in pip_index_env_var_names(active_indices)
+            if name in env_vars
+        }
+        if env_vars and not no_env_commands
+        else {}
     )
+    # Validate ambient inputs early, but defer commands until the pip target is ready.
+    _validate_pip_indices_env_vars(
+        active_indices,
+        dry_run=dry_run,
+        provided_names=index_commands,
+    )
+    if dry_run and (
+        deferred := ", ".join(name for name in index_commands if name not in os.environ)
+    ):
+        print(
+            f"Dry run: Environment variable(s) {deferred} would be resolved by "
+            "env_vars command(s) during install.",
+            file=sys.stderr,
+        )
     if conda_lock_file:
         if conda_executable is None:
             print(
@@ -1415,6 +1451,12 @@ def _install_command(  # noqa: PLR0912, PLR0915
         )
         conda_run = _maybe_conda_run(conda_executable, conda_env_name, conda_env_prefix)
 
+    index_args = prepare_pip_index_arguments(
+        active_indices,
+        dry_run=dry_run,
+        env_overrides=None if dry_run else resolve_env_vars(index_commands),
+    )
+
     if install_pip_dependencies:
         use_uv = _use_uv(no_uv)
         # uv resolves the whole command up front. Local dependencies must be
@@ -1482,6 +1524,7 @@ def _install_all_command(
     overwrite_pins: list[str] | None = None,
     skip_dependencies: list[str] | None = None,
     no_uv: bool = True,
+    no_env_commands: bool = False,
     verbose: bool = False,
 ) -> None:  # pragma: no cover
     found_files = find_requirements_files(
@@ -1508,6 +1551,7 @@ def _install_all_command(
         overwrite_pins=overwrite_pins,
         skip_dependencies=skip_dependencies,
         no_uv=no_uv,
+        no_env_commands=no_env_commands,
         verbose=verbose,
     )
 
@@ -2032,6 +2076,7 @@ def _main() -> None:  # noqa: PLR0912
             skip_dependencies=args.skip_dependency,
             overwrite_pins=args.overwrite_pin,
             no_uv=args.no_uv,
+            no_env_commands=args.no_env_commands,
             verbose=args.verbose,
         )
     elif args.command == "install-all":
@@ -2052,6 +2097,7 @@ def _main() -> None:  # noqa: PLR0912
             skip_dependencies=args.skip_dependency,
             overwrite_pins=args.overwrite_pin,
             no_uv=args.no_uv,
+            no_env_commands=args.no_env_commands,
             verbose=args.verbose,
         )
     elif args.command == "conda-lock":  # pragma: no cover
@@ -2119,6 +2165,6 @@ def main() -> None:
     """Run the command-line tool with user-facing error reporting."""
     try:
         _main()
-    except MissingPipIndexEnvironmentVariablesError as error:
+    except (MissingPipIndexEnvironmentVariablesError, EnvVarCommandError) as error:
         print(f"❌ {error}", file=sys.stderr)
         sys.exit(1)
