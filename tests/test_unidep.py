@@ -2896,13 +2896,19 @@ def test_sel_rejects_conda_dependency_covering_only_one_active_linux_arch(
     assert "[linux64]" in env_spec.conda.ca.items[0][0].value  # type: ignore[attr-defined]
 
 
-def test_sel_rejects_incompatible_conda_prefix_and_range_across_linux_arches(
+@pytest.mark.parametrize(
+    ("prefix", "bound"),
+    [("=1.26", ">=2"), ("=1.26rc1", ">=1"), ("=1.26.*", ">=1")],
+)
+def test_sel_rejects_unproven_conda_prefix_intersections_across_linux_arches(
     tmp_path: Path,
+    prefix: str,
+    bound: str,
 ) -> None:
     path = tmp_path / "requirements.yaml"
     path.write_text(
         "platforms: [linux-64, linux-aarch64]\n"
-        "dependencies: ['numpy =1.26:linux64', 'numpy >=2:aarch64']\n",
+        f"dependencies: ['numpy {prefix}:linux64', 'numpy {bound}:aarch64']\n",
     )
     parsed = parse_requirements(path)
     with pytest.raises(ValueError, match=r"sel\(\.\.\.\).*linux.*selector='comment'"):
@@ -2918,4 +2924,22 @@ def test_sel_rejects_incompatible_conda_prefix_and_range_across_linux_arches(
         parsed.platforms,
         selector="comment",
     )
-    assert set(env_spec.conda) == {"numpy =1.26", "numpy >=2"}
+    assert set(env_spec.conda) == {f"numpy {prefix}", f"numpy {bound}"}
+
+
+@pytest.mark.parametrize("prefix", ["=3.14.0rc2", "=3.14.*"])
+def test_conda_exports_non_numeric_prefix_with_bound_on_one_platform(
+    tmp_path: Path,
+    prefix: str,
+) -> None:
+    path = tmp_path / "requirements.yaml"
+    path.write_text(
+        f"platforms: [linux-64]\ndependencies: ['python {prefix}', 'python >=3.13']\n",
+    )
+    parsed = parse_requirements(path)
+    env_spec = create_conda_env_specification(
+        parsed.dependency_entries,
+        [],
+        parsed.platforms,
+    )
+    assert env_spec.conda == [f"python >=3.13,{prefix}"]

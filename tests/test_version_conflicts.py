@@ -219,9 +219,6 @@ def test_conda_prefix_intersection_keeps_matching_prereleases() -> None:
     assert combine_version_pinnings(["=1.26", "<1.26"], which="conda") == "=1.26,<1.26"
 
 
-def test_conda_prefix_intersection_rejects_non_numeric_prefix_with_bounds() -> None:
-    with pytest.raises(
-        VersionConflictError,
-        match="Cannot safely combine Conda prefix",
-    ):
-        combine_version_pinnings(["=1.26rc1", ">=2"], which="conda")
+def test_unmodeled_conda_prefix_does_not_hide_conflicting_bounds() -> None:
+    with pytest.raises(VersionConflictError, match="Contradictory version pinnings"):
+        combine_version_pinnings(["=3.14.0rc2", ">=3.13", "<3.13"], which="conda")

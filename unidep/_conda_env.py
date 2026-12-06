@@ -125,7 +125,10 @@ def _ensure_sel_representable(
         unique_specs = list(dict.fromkeys(spec for _, spec in platform_specs))
         if len(unique_specs) > 1:
             try:
-                merged_spec = _maybe_new_spec_with_combined_pinnings(unique_specs)
+                merged_spec = _maybe_new_spec_with_combined_pinnings(
+                    unique_specs,
+                    strict_conda_prefix=True,
+                )
             except VersionConflictError:
                 msg = (
                     "Selected dependencies cannot be represented with `sel(...)` "

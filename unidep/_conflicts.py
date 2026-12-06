@@ -102,14 +102,21 @@ def _pop_unused_platforms_and_maybe_expand_none(
 
 def _maybe_new_spec_with_combined_pinnings(
     specs: list[Spec],
+    *,
+    strict_conda_prefix: bool = False,
 ) -> Spec:
     pinned_specs = [m for m in specs if m.pin is not None]
     if len(pinned_specs) == 1:
         return pinned_specs[0]
     if len(pinned_specs) > 1:
         first = pinned_specs[0]
-        pins = [m.pin for m in pinned_specs]
-        pin = combine_version_pinnings(pins, name=first.name, which=first.which)  # type: ignore[arg-type]
+        pins = [m.pin for m in pinned_specs if m.pin is not None]
+        pin = combine_version_pinnings(
+            pins,
+            name=first.name,
+            which=first.which,
+            strict_conda_prefix=strict_conda_prefix,
+        )
         return Spec(
             name=first.name,
             which=first.which,
@@ -217,23 +224,22 @@ def _parse_pinning(pinning: str) -> tuple[str, version.Version]:
 
 def _is_redundant(pinning: str, other_pinnings: list[str]) -> bool:
     """Determines if a version pinning is redundant given a list of other pinnings."""
+    operator = extract_version_operator(pinning)
+    if not operator.startswith(("<", ">")):
+        return False  # Prefix pins and exclusions are never removed here.
     op, version = _parse_pinning(pinning)
 
     for other in other_pinnings:
+        if other == pinning or not other.startswith(op[0]):
+            continue
         other_op, other_version = _parse_pinning(other)
-        if other == pinning:
-            continue
 
-        if op[0] != other_op[0]:
-            continue
         if op.startswith("<") and version > other_version:
             return True
         if op.startswith(">") and version < other_version:
             return True
-        if (
-            op[0] in "<>"
-            and version == other_version
-            and (len(op) > len(other_op) or (op == other_op and other < pinning))
+        if version == other_version and (
+            len(op) > len(other_op) or (op == other_op and other < pinning)
         ):
             return True
 
@@ -276,23 +282,26 @@ def _check_pinning_bounds(
     error_message: str,
     *,
     conda_prefix: str | None,
+    strict_conda_prefix: bool,
 ) -> None:
     constraints = [
         (pin, *_parse_pinning(pin)) for pin in pinnings if not pin.startswith("=")
     ]
     if conda_prefix is not None and constraints:
         prefix = conda_prefix[1:]
-        head, _, last = prefix.rpartition(".")
-        if not all(part.isdecimal() for part in prefix.split(".")):
+        if all(part.isdecimal() for part in prefix.split(".")):
+            head, _, last = prefix.rpartition(".")
+            next_prefix = f"{head}.{int(last) + 1}" if head else str(int(last) + 1)
+            # Prefix matching includes prereleases of this prefix, but not those of
+            # the next prefix. These bounds are for validation, not for export.
+            constraints[:0] = [
+                (conda_prefix, ">=", version.Version(f"{prefix}.dev0")),
+                (conda_prefix, "<", version.Version(f"{next_prefix}.dev0")),
+            ]
+        elif strict_conda_prefix:
             msg = f"Cannot safely combine Conda prefix '{conda_prefix}' with bounds."
             raise VersionConflictError(msg)
-        next_prefix = f"{head}.{int(last) + 1}" if head else str(int(last) + 1)
-        # Prefix matching includes prereleases of this prefix, but not those of
-        # the next prefix. These bounds are for validation, not for export.
-        constraints[:0] = [
-            (conda_prefix, ">=", version.Version(f"{prefix}.dev0")),
-            (conda_prefix, "<", version.Version(f"{next_prefix}.dev0")),
-        ]
+        # In a single platform's export, Conda can handle unmodeled prefixes.
 
     exclusions = {ver: pin for pin, op, ver in constraints if op == "!="}
     for first, second in combinations(constraints, 2):
@@ -315,15 +324,19 @@ def combine_version_pinnings(
     *,
     name: str | None = None,
     which: CondaPip = "conda",
+    strict_conda_prefix: bool = False,
 ) -> str:
-    """Combines a list of version pinnings into a single string."""
+    """Combine version pins, checking opaque Conda prefixes only in strict mode."""
     pinnings = [p for p in pinnings if p != ""]
     pinnings = _split_pinnings(pinnings)
     pinnings = _deduplicate(pinnings)
     if len(pinnings) == 1:
         return pinnings[0]
     for pin in pinnings:
-        if not _is_valid_pinning(pin):
+        version_pin = (
+            pin.removesuffix(".*") if which == "conda" and pin.startswith("=") else pin
+        )
+        if not _is_valid_pinning(version_pin):
             ops = ", ".join(VALID_OPERATORS)
             url = f"{_REPO_URL}/blob/main/README.md#supported-version-pinnings"
             msg = (
@@ -375,5 +388,6 @@ def combine_version_pinnings(
         non_redundant_pinnings,
         err_msg,
         conda_prefix=max(exact_pinnings, key=len) if exact_pinnings else None,
+        strict_conda_prefix=strict_conda_prefix,
     )
     return ",".join(non_redundant_pinnings)
