@@ -70,15 +70,13 @@ def _validate_pip_indices_env_vars(
     pip_indices: Sequence[str],
     *,
     dry_run: bool = False,
-    env: Mapping[str, str] | None = None,
     provided_names: Container[str] = (),
 ) -> bool:
-    """Validate ambient or explicitly supplied names, allowing deferred values."""
-    env = os.environ if env is None else env
+    """Validate ambient variables, allowing names supplied by commands or overrides."""
     missing_names = [
         name
         for name in pip_index_env_var_names(pip_indices)
-        if name not in env and name not in provided_names
+        if name not in os.environ and name not in provided_names
     ]
     if not missing_names:
         return True
@@ -128,28 +126,18 @@ def build_pip_index_arguments(
     pip_indices: Sequence[str],
     *,
     dry_run: bool = False,
-    env: Mapping[str, str] | None = None,
     env_overrides: Mapping[str, str] | None = None,
 ) -> list[str]:
-    """Build installer arguments, overlaying literal values on the selected env."""
+    """Build installer arguments with native expansion and literal overrides."""
     overrides = env_overrides or {}
     if not _validate_pip_indices_env_vars(
         pip_indices,
         dry_run=dry_run,
-        env=env,
         provided_names=overrides,
     ):
         return _format_pip_index_arguments(pip_indices)
-    if env is None:
-        return _format_pip_index_arguments(
-            [_expand_ambient_index(url, overrides) for url in pip_indices],
-        )
-    lookup = {**env, **overrides} if overrides else env
     return _format_pip_index_arguments(
-        [
-            _ENV_VAR_PATTERN.sub(lambda match: lookup[_placeholder_name(match)], index)
-            for index in pip_indices
-        ],
+        [_expand_ambient_index(url, overrides) for url in pip_indices],
     )
 
 
@@ -157,22 +145,14 @@ def prepare_pip_index_arguments(
     pip_indices: Sequence[str],
     *,
     dry_run: bool = False,
-    env: Mapping[str, str] | None = None,
     env_overrides: Mapping[str, str] | None = None,
 ) -> PipIndexArguments:
     """Keep expanded credentials out of the display argv, even in URL paths."""
-    display_args = _format_pip_index_arguments(pip_indices)
-    if dry_run:
-        _validate_pip_indices_env_vars(
-            pip_indices,
-            dry_run=True,
-            env=env,
-            provided_names=env_overrides or (),
-        )
-        return PipIndexArguments([], display_args)
     return PipIndexArguments(
-        build_pip_index_arguments(pip_indices, env=env, env_overrides=env_overrides),
-        display_args,
+        []
+        if dry_run
+        else build_pip_index_arguments(pip_indices, env_overrides=env_overrides),
+        _format_pip_index_arguments(pip_indices),
     )
 
 

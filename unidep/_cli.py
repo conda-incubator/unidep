@@ -1180,17 +1180,15 @@ def _run_pip_install(
     print_command(label, format_command_for_display(display_command))
     if dry_run:
         return
-    try:
-        subprocess.run([*installer, *index_args.installer, *arguments], check=True)
-    except subprocess.CalledProcessError as exc:
-        returncode = exc.returncode
-    else:
-        return
-    # Leave the handler before raising so the original argv is not in __context__.
-    raise subprocess.CalledProcessError(
-        returncode,
-        redact_command_for_exception(display_command),
+    result = subprocess.run(
+        [*installer, *index_args.installer, *arguments],
+        check=False,
     )
+    if result.returncode:
+        raise subprocess.CalledProcessError(
+            result.returncode,
+            redact_command_for_exception(display_command),
+        )
 
 
 def _pip_install_local_arguments(
@@ -1362,19 +1360,29 @@ def _install_command(  # noqa: PLR0912, PLR0915
     install_pip_dependencies = bool(env_spec.pip) and not skip_pip
     needs_python = install_pip_dependencies or bool(local_paths.all_paths)
     active_indices = env_spec.pip_indices if needs_python else ()
-    helper_names = (
-        tuple(
-            name for name in pip_index_env_var_names(active_indices) if name in env_vars
-        )
-        if env_vars and not dry_run and not no_env_commands
-        else ()
+    index_commands = (
+        {
+            name: env_vars[name]
+            for name in pip_index_env_var_names(active_indices)
+            if name in env_vars
+        }
+        if env_vars and not no_env_commands
+        else {}
     )
     # Validate ambient inputs early, but defer commands until the pip target is ready.
-    if helper_names:
-        _validate_pip_indices_env_vars(active_indices, provided_names=helper_names)
-        index_args = None
-    else:
-        index_args = prepare_pip_index_arguments(active_indices, dry_run=dry_run)
+    _validate_pip_indices_env_vars(
+        active_indices,
+        dry_run=dry_run,
+        provided_names=index_commands,
+    )
+    if dry_run and (
+        deferred := ", ".join(name for name in index_commands if name not in os.environ)
+    ):
+        print(
+            f"Dry run: Environment variable(s) {deferred} would be resolved by "
+            "env_vars command(s) during install.",
+            file=sys.stderr,
+        )
     if conda_lock_file:
         if conda_executable is None:
             print(
@@ -1443,11 +1451,11 @@ def _install_command(  # noqa: PLR0912, PLR0915
         )
         conda_run = _maybe_conda_run(conda_executable, conda_env_name, conda_env_prefix)
 
-    if index_args is None:
-        index_args = prepare_pip_index_arguments(
-            active_indices,
-            env_overrides=resolve_env_vars(helper_names, env_vars, env=os.environ),
-        )
+    index_args = prepare_pip_index_arguments(
+        active_indices,
+        dry_run=dry_run,
+        env_overrides=None if dry_run else resolve_env_vars(index_commands),
+    )
 
     if install_pip_dependencies:
         use_uv = _use_uv(no_uv)

@@ -395,12 +395,15 @@ def test_malformed_config_types_raise_path_qualified_value_errors(
     assert expected in str(error.value)
 
 
-def test_null_optional_groups_are_treated_as_absent(tmp_path: Path) -> None:
+def test_null_optional_config_tables_are_treated_as_absent(tmp_path: Path) -> None:
     path = tmp_path / "requirements.yaml"
-    path.write_text("dependencies: [numpy]\noptional_dependencies: null\n")
+    path.write_text("dependencies: [numpy]\noptional_dependencies: null\nenv_vars:\n")
     parsed = parse_requirements(path, extras="*")
     assert "numpy" in parsed.requirements
     assert not parsed.optional_dependencies
+    assert tomllib.loads(yaml_to_toml(path))["tool"]["unidep"] == {
+        "dependencies": ["numpy"],
+    }
 
 
 def test_directory_discovers_malformed_toml_tool_table(tmp_path: Path) -> None:

@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import textwrap
+from contextlib import nullcontext
 from pathlib import Path  # noqa: TC003
 from unittest.mock import MagicMock, patch
 
@@ -22,22 +23,21 @@ from unidep._pip_indices import (
 )
 
 
-def test_explicit_index_env_is_literal_and_does_not_fall_back(
+def test_index_overrides_are_literal_and_keep_ambient_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     value = r"literal$OTHER\1"
-    template = "https://$TOKEN@example.test/${TOKEN}/%OTHER%"
+    template = "https://$TOKEN@example.test/${TOKEN}/${OTHER}/simple/"
     monkeypatch.setenv("TOKEN", "ambient")
-    with pytest.raises(MissingPipIndexEnvironmentVariablesError, match="TOKEN"):
-        prepare_pip_index_arguments([template], env={})
+    monkeypatch.setenv("OTHER", "fallback")
 
     args = prepare_pip_index_arguments(
         [template],
-        env={"TOKEN": value, "OTHER": "unused"},
+        env_overrides={"TOKEN": value},
     )
     assert args.installer == [
         "--index-url",
-        f"https://{value}@example.test/{value}/%OTHER%",
+        f"https://{value}@example.test/{value}/fallback/simple/",
     ]
     assert args.display == ["--index-url", template]
 
@@ -53,9 +53,12 @@ def test_ambient_index_env_uses_platform_expansion(
     assert args.display == ["--index-url", template]
 
 
+@pytest.mark.parametrize("dry_run", [False, True])
 def test_missing_ambient_index_var_stops_conda_and_helper(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    dry_run: bool,  # noqa: FBT001
 ) -> None:
     req = tmp_path / "requirements.yaml"
     req.write_text(
@@ -67,15 +70,21 @@ def test_missing_ambient_index_var_stops_conda_and_helper(
         dependencies: [numpy, {pip: private-package}]
         """),
     )
+    monkeypatch.delenv("HELPER_TOKEN", raising=False)
     monkeypatch.delenv("MISSING_AMBIENT", raising=False)
     result = subprocess.CompletedProcess(("refresh-index",), 0, b"synthetic\n")
+    expected = (
+        nullcontext()
+        if dry_run
+        else pytest.raises(
+            MissingPipIndexEnvironmentVariablesError,
+            match="MISSING_AMBIENT",
+        )
+    )
     with (
         patch("unidep._cli._maybe_exe", return_value="micromamba"),
         patch("subprocess.run", return_value=result) as run,
-        pytest.raises(
-            MissingPipIndexEnvironmentVariablesError,
-            match="MISSING_AMBIENT",
-        ),
+        expected,
     ):
         _install_command(
             req,
@@ -83,11 +92,17 @@ def test_missing_ambient_index_var_stops_conda_and_helper(
             conda_env_name=None,
             conda_env_prefix=None,
             conda_lock_file=None,
-            dry_run=False,
+            dry_run=dry_run,
             editable=False,
             skip_local=True,
         )
     run.assert_not_called()
+    if dry_run:
+        err = capsys.readouterr().err
+        assert (
+            "Unresolved environment variable(s) MISSING_AMBIENT in pip_indices" in err
+        )
+        assert "HELPER_TOKEN would be resolved by env_vars command(s)" in err
 
 
 def test_mixed_index_credentials_preserve_native_ambient_expansion(
@@ -100,7 +115,9 @@ def test_mixed_index_credentials_preserve_native_ambient_expansion(
         pip_indices:
           - https://example.test/%AMBIENT%/$HELPER_TOKEN/${OTHER}/simple/
           - https://other.test/%AMBIENT%/simple/
-        env_vars: {HELPER_TOKEN: {command: [refresh-index], refresh: always}}
+        env_vars:
+          HELPER_TOKEN: {command: [refresh-index], refresh: always}
+          UNUSED_TOKEN: {command: [must-not-run], refresh: always}
         dependencies: [{pip: private-package}]
         """),
     )

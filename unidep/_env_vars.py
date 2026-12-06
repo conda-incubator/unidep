@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, cast
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Mapping
     from pathlib import Path
 
 
@@ -100,18 +101,10 @@ def _run_env_var_command(name: str, spec: EnvVarCommand) -> str:
     raise EnvVarCommandError(msg)
 
 
-def resolve_env_vars(
-    names: Iterable[str],
-    specs: Mapping[str, EnvVarCommand],
-    *,
-    env: Mapping[str, str],
-) -> dict[str, str]:
-    """Resolve requested names once in input order without modifying the environment."""
-    resolved: dict[str, str] = {}
-    for name in dict.fromkeys(names):
-        spec = specs.get(name)
-        if spec is not None and (spec.refresh == "always" or name not in env):
-            resolved[name] = _run_env_var_command(name, spec)
-        elif name in env:
-            resolved[name] = env[name]
-    return resolved
+def resolve_env_vars(specs: Mapping[str, EnvVarCommand]) -> dict[str, str]:
+    """Return only command-generated overrides, without modifying the environment."""
+    return {
+        name: _run_env_var_command(name, spec)
+        for name, spec in specs.items()
+        if spec.refresh == "always" or name not in os.environ
+    }

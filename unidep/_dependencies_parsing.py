@@ -326,7 +326,10 @@ def _normalize_config(data: object, path: Path) -> dict[str, Any]:
             f"Valid keys: {', '.join(documented_keys)}."
         )
         raise ValueError(msg)
-    parse_env_vars(normalized.get("env_vars", {}), source=path)
+    if normalized.get("env_vars") is None:
+        normalized.pop("env_vars", None)
+    else:
+        parse_env_vars(normalized["env_vars"], source=path)
     return normalized
 
 

@@ -71,15 +71,10 @@ def test_pip_install_local_error_redacts_index_credentials(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("PRIVATE_REPO_TOKEN", "synthetic-token")
-    index_url = "https://token:synthetic-token@private.example.com/simple/"
-
     with (
         patch(
             "unidep._cli.subprocess.run",
-            side_effect=subprocess.CalledProcessError(
-                1,
-                ["/usr/bin/python", "-m", "pip", "install", "--index-url", index_url],
-            ),
+            return_value=subprocess.CompletedProcess([], 1),
         ),
         pytest.raises(subprocess.CalledProcessError) as exc_info,
     ):
@@ -165,7 +160,6 @@ def test_install_command_error_redacts_index_credentials(
     tmp_path: Path,
 ) -> None:
     monkeypatch.setenv("PRIVATE_REPO_TOKEN", "synthetic-token")
-    index_url = "https://token:synthetic-token@private.example.com/simple/"
     req_file = tmp_path / "requirements.yaml"
     req_file.write_text(
         """\
@@ -181,10 +175,7 @@ dependencies:
         patch("unidep._cli._maybe_conda_executable", return_value=None),
         patch(
             "unidep._cli.subprocess.run",
-            side_effect=subprocess.CalledProcessError(
-                1,
-                ["/usr/bin/python", "-m", "pip", "install", "--index-url", index_url],
-            ),
+            return_value=subprocess.CompletedProcess([], 1),
         ),
         pytest.raises(subprocess.CalledProcessError) as exc_info,
     ):

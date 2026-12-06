@@ -18,7 +18,6 @@ from unidep._pip_indices import MissingPipIndexEnvironmentVariablesError
 
 if TYPE_CHECKING:
     from pathlib import Path
-    from typing import NoReturn
     from unittest.mock import MagicMock
 
 PRIVATE_INDEX = "https://user:${UNIDEP_TEST_TOKEN}@private.example/simple/"
@@ -172,6 +171,7 @@ def test_export_does_not_run_env_commands(
         (["--skip-pip"], 1),
         (["--skip-pip", "--skip-local"], 0),
         (["--dry-run"], 0),
+        (["--dry-run", "--no-env-commands"], 0),
     ],
 )
 def test_install_refreshes_only_for_active_indices(
@@ -208,7 +208,14 @@ def test_install_refreshes_only_for_active_indices(
         )
     out, err = capsys.readouterr()
     assert "fresh-secret" not in out + err
-    assert bool(err) == ("--dry-run" in flags)
+    if "--no-env-commands" in flags:
+        assert "Unresolved environment variable(s) UNIDEP_TEST_TOKEN" in err
+        assert "would be resolved by" not in err
+    elif "--dry-run" in flags:
+        assert "UNIDEP_TEST_TOKEN would be resolved by env_vars command(s)" in err
+        assert "Unresolved environment variable(s)" not in err
+    else:
+        assert not err
 
 
 @pytest.mark.parametrize("preflight", ["missing-lock-target", "missing-python"])
@@ -307,6 +314,7 @@ def test_installer_gets_expanded_deduplicated_indices_without_logging_secrets(
     monkeypatch.delenv("CONDA_PREFIX", raising=False)
     monkeypatch.delenv("MAMBA_ROOT_PREFIX", raising=False)
     with patch("subprocess.run") as run:
+        run.return_value = subprocess.CompletedProcess([], 0)
         _install_command(
             *index_projects,
             conda_executable=None,
@@ -331,7 +339,7 @@ def test_installer_gets_expanded_deduplicated_indices_without_logging_secrets(
             "private-package",
             "public-package",
         ],
-        check=True,
+        check=False,
     )
     out = capsys.readouterr().out
     assert "example-secret" not in out
@@ -362,14 +370,11 @@ def test_installer_uses_index_template_in_logs_and_exceptions(
     if phase == "local":
         (tmp_path / "setup.py").write_text("from setuptools import setup\nsetup()\n")
 
-    def fail(command: list[str], *, check: bool) -> NoReturn:
-        assert check
-        raise subprocess.CalledProcessError(1, command)
-
     expected = (
         nullcontext() if dry_run else pytest.raises(subprocess.CalledProcessError)
     )
-    with patch("subprocess.run", side_effect=fail) as run, expected as failure:
+    result: subprocess.CompletedProcess[bytes] = subprocess.CompletedProcess([], 1)
+    with patch("subprocess.run", return_value=result) as run, expected as failure:
         _install_command(
             req,
             conda_executable=None,

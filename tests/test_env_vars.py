@@ -79,13 +79,13 @@ def test_env_var_specs_merge_across_files(tmp_path: Path, key: str | None) -> No
     assert "sentinel" not in str(error.value)
 
 
-def test_resolve_requested_vars_only(
+def test_resolve_vars_returns_only_command_overrides(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("UNIDEP_FIRST", "ambient")
     monkeypatch.delenv("UNIDEP_SECOND", raising=False)
-    unused = {"command": ["must-not-run"]}
+    monkeypatch.setenv("UNIDEP_EMPTY", "")
     get_token = (
         f"import os, sys; assert os.getcwd() == {str(Path.cwd())!r}; "
         r"sys.stdout.buffer.write(b' fresh value \r\n\r\n')"
@@ -98,25 +98,16 @@ def test_resolve_requested_vars_only(
                 "refresh": "always",
             },
             "UNIDEP_SECOND": {"command": [sys.executable, "-c", from_env]},
-            "EMPTY": unused,
-            "UNUSED": unused,
+            "UNIDEP_EMPTY": {"command": ["must-not-run"]},
         },
         source=tmp_path / "requirements.yaml",
     )
-    ambient = {"UNIDEP_FIRST": "ambient", "EMPTY": "", "NO_SPEC": "present"}
-    resolved = resolve_env_vars(
-        ["UNIDEP_FIRST", "UNIDEP_SECOND", "UNIDEP_FIRST", "EMPTY", "NO_SPEC", "UNSET"],
-        specs,
-        env=ambient,
-    )
-    assert resolved == {
+    assert resolve_env_vars(specs) == {
         "UNIDEP_FIRST": " fresh value ",
         "UNIDEP_SECOND": "ambient",
-        "EMPTY": "",
-        "NO_SPEC": "present",
     }
-    assert ambient == {"UNIDEP_FIRST": "ambient", "EMPTY": "", "NO_SPEC": "present"}
     assert os.environ["UNIDEP_FIRST"] == "ambient"
+    assert os.environ["UNIDEP_EMPTY"] == ""
     assert "UNIDEP_SECOND" not in os.environ
 
 
@@ -160,7 +151,7 @@ def test_command_failures_are_redacted(
                 b"stderr-sentinel",
             )
         with pytest.raises(EnvVarCommandError, match=f"TOKEN.*{reason}") as error:
-            resolve_env_vars(["TOKEN"], {"TOKEN": EnvVarCommand(command)}, env={})
+            resolve_env_vars({"TOKEN": EnvVarCommand(command, refresh="always")})
     assert "sentinel" not in repr(error.value)
     assert error.value.__cause__ is None
     assert error.value.__context__ is None
