@@ -5,6 +5,7 @@ This module provides the `unidep conda-lock` CLI command, used in `unidep._cli`.
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import sys
@@ -15,7 +16,6 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from packaging.utils import canonicalize_name
 from ruamel.yaml import YAML
 
 from unidep._dependencies_parsing import find_requirements_files, parse_requirements
@@ -23,12 +23,121 @@ from unidep._dependency_selection import (
     collapse_selected_universals,
     select_conda_like_requirements,
 )
-from unidep.utils import add_comment_to_file, remove_top_comments, warn
+from unidep.utils import (
+    add_comment_to_file,
+    dependency_name_key,
+    remove_top_comments,
+    warn,
+)
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from typing import Literal
 
+    from unidep._dependencies_parsing import DependencyEntry
     from unidep.platform_definitions import CondaPip, Platform
+
+_SKIPPED_KEY = "unidep.skipped_dependencies"
+
+
+class PartialLockError(ValueError):
+    """A partial lock cannot be generated or installed as requested."""
+
+
+class LockExclusions(NamedTuple):
+    """Names eligible for repair and packages already supplied by the lock."""
+
+    skipped: list[str]
+    locked: set[tuple[CondaPip, str]]
+
+
+def read_lock_exclusions(lock_file: Path, platform: Platform) -> LockExclusions | None:
+    """Read explicit partial-lock metadata, never inferring it from comments."""
+    data = YAML(typ="safe").load(lock_file) or {}
+    custom = (data.get("metadata") or {}).get("custom_metadata") or {}
+    if _SKIPPED_KEY not in custom:
+        return None
+    raw = custom[_SKIPPED_KEY]
+    try:
+        skipped = json.loads(raw) if isinstance(raw, str) else None
+    except ValueError:
+        skipped = None
+    if not isinstance(skipped, list) or not all(
+        isinstance(name, str) and name.strip() for name in skipped
+    ):
+        msg = (
+            f"Invalid metadata.custom_metadata[{_SKIPPED_KEY!r}] in `{lock_file}`: "
+            "expected a JSON list of non-empty package names. Regenerate the lock."
+        )
+        raise PartialLockError(msg)
+    return LockExclusions(
+        skipped,
+        {
+            (p["manager"], dependency_name_key(p["name"], p["manager"]))
+            for p in data["package"]
+            if p["platform"] == platform
+        },
+    )
+
+
+def partition_lock_sources(
+    entries: list[DependencyEntry],
+    skip_dependencies: Sequence[str],
+    platforms: list[Platform],
+) -> tuple[list[DependencyEntry], set[str], list[Platform]]:
+    """Filter roots and record matched exclusions and potential pip repair targets."""
+    if not skip_dependencies:
+        return entries, set(), []
+    kept = []
+    matched: set[str] = set()
+    deferred_pip: set[Platform] = set()
+    for entry in entries:
+        retained = {}
+        for spec in (entry.conda, entry.pip):
+            if spec is None:
+                continue
+            names = {
+                name
+                for name in skip_dependencies
+                if dependency_name_key(name, spec.which)
+                == dependency_name_key(spec.name, spec.which)
+            }
+            if not names:
+                retained[spec.which] = spec
+                continue
+            targets = set(platforms).intersection(spec.platforms() or platforms)
+            if targets:
+                matched.update(names)
+                if spec.which == "pip":
+                    # Install-time pins and skips can change the winning source.
+                    deferred_pip.update(targets)
+        if retained:
+            kept.append(
+                entry._replace(conda=retained.get("conda"), pip=retained.get("pip")),
+            )
+    if deferred_pip and any(
+        dependency_name_key(name, "conda") == "pip" for name in skip_dependencies
+    ):
+        msg = "Cannot skip Conda `pip` when skipped pip dependencies may need repair."
+        raise PartialLockError(msg)
+    return kept, matched, sorted(deferred_pip)
+
+
+def _update_lock_exclusions(metadata: dict[str, Any], skipped: set[str]) -> bool:
+    custom = metadata.get("custom_metadata") or {}
+    if skipped:
+        encoded = json.dumps(sorted(skipped))
+        if custom.get(_SKIPPED_KEY) == encoded:
+            return False
+        custom[_SKIPPED_KEY] = encoded
+        metadata["custom_metadata"] = custom
+    elif _SKIPPED_KEY in custom:
+        del custom[_SKIPPED_KEY]
+        if not custom:
+            del metadata["custom_metadata"]
+    else:
+        return False
+    return True
 
 
 def _run_conda_lock(
@@ -104,7 +213,7 @@ def _conda_lock_global(
 
     tmp_env = directory / "tmp.environment.yaml"
     conda_lock_output = directory / lockfile
-    _merge_command(
+    skipped = _merge_command(
         depth=depth,
         directory=directory,
         files=files,
@@ -120,6 +229,7 @@ def _conda_lock_global(
         skip_dependencies=skip_dependencies,
         verbose=verbose,
         validate_pip_indices=True,
+        for_lock=True,
     )
     _run_conda_lock(
         tmp_env,
@@ -127,6 +237,10 @@ def _conda_lock_global(
         check_input_hash=check_input_hash,
         extra_flags=extra_flags,
     )
+    yaml = YAML(typ="rt")
+    data = yaml.load(conda_lock_output)
+    if _update_lock_exclusions(data["metadata"], skipped):
+        yaml.dump(data, conda_lock_output)
     print(f"✅ Global dependencies locked successfully in `{conda_lock_output}`.")
     return conda_lock_output
 
@@ -216,12 +330,6 @@ def _add_package_to_lock(
     return key
 
 
-def _strip_pip_extras(name: str) -> str:
-    if not name.endswith("]") or "[" not in name:
-        return name
-    return name.split("[", 1)[0]
-
-
 def _find_lock_key(
     *,
     name: str,
@@ -234,11 +342,11 @@ def _find_lock_key(
         return key
     if which != "pip":
         return None
-    normalized_name = canonicalize_name(_strip_pip_extras(name))
+    normalized_name = dependency_name_key(name, which)
     for _which, _platform, _name in packages:
         if _which != which or _platform != platform:
             continue
-        if canonicalize_name(_strip_pip_extras(_name)) == normalized_name:
+        if dependency_name_key(_name, which) == normalized_name:
             return (_which, _platform, _name)
     return None
 
@@ -351,9 +459,12 @@ def _discard_skipped_missing_keys(
 ) -> None:
     if not skip_dependencies:
         return
-    skipped = {canonicalize_name(_strip_pip_extras(name)) for name in skip_dependencies}
     for key in list(missing_keys):
-        if canonicalize_name(_strip_pip_extras(key[2])) in skipped:
+        which, _, name = key
+        if any(
+            dependency_name_key(name, which) == dependency_name_key(skip, which)
+            for skip in skip_dependencies
+        ):
             missing_keys.discard(key)
 
 
@@ -365,9 +476,20 @@ def _conda_lock_subpackage(
     platforms: list[Platform],
     yaml: YAML | None,  # Passing this to preserve order!
     skip_dependencies: list[str] | None = None,
+    ignore_pins: list[str] | None = None,
+    overwrite_pins: list[str] | None = None,
 ) -> Path:
     skip_dependencies = skip_dependencies or []
-    requirements = parse_requirements(file, skip_dependencies=skip_dependencies)
+    requirements = parse_requirements(
+        file,
+        ignore_pins=ignore_pins,
+        overwrite_pins=overwrite_pins,
+    )
+    entries, skipped, deferred_pip = partition_lock_sources(
+        requirements.dependency_entries,
+        skip_dependencies,
+        platforms,
+    )
     locked: list[dict[str, Any]] = []
     locked_keys: set[tuple[CondaPip, Platform, str]] = set()
     missing_keys: set[tuple[CondaPip, Platform, str]] = set()
@@ -380,8 +502,17 @@ def _conda_lock_subpackage(
         missing_keys=missing_keys,
     )
 
+    for target in deferred_pip:
+        if ("conda", target, "pip") not in lock_spec.packages:
+            msg = (
+                f"Global lock is missing Conda `pip` on {target}, needed by `{file}`. "
+                "Regenerate the global lock."
+            )
+            raise PartialLockError(msg)
+        add_pkg(name="pip", which="conda", platform=target)
+
     selected = collapse_selected_universals(
-        select_conda_like_requirements(requirements.dependency_entries, platforms),
+        select_conda_like_requirements(entries, platforms),
         platforms,
     )
     for target_platform, candidates in selected.items():
@@ -428,6 +559,11 @@ def _conda_lock_subpackage(
         "platforms": platforms,
         "sources": [str(file)],
     }
+    if conda_lock_output.is_file():
+        previous = yaml.load(conda_lock_output) or {}
+        if custom := (previous.get("metadata") or {}).get("custom_metadata"):
+            metadata["custom_metadata"] = custom
+    _update_lock_exclusions(metadata, skipped)
     with conda_lock_output.open("w") as fp:
         yaml.dump({"version": 1, "metadata": metadata, "package": locked}, fp)
     add_comment_to_file(
@@ -496,6 +632,9 @@ def _conda_lock_subpackages(
     depth: int,
     conda_lock_file: str | Path,
     skip_dependencies: list[str] | None = None,
+    *,
+    ignore_pins: list[str] | None = None,
+    overwrite_pins: list[str] | None = None,
 ) -> list[Path]:
     skip_dependencies = skip_dependencies or []
     conda_lock_file = Path(conda_lock_file)
@@ -520,6 +659,8 @@ def _conda_lock_subpackages(
             platforms=platforms,
             yaml=yaml,
             skip_dependencies=skip_dependencies,
+            ignore_pins=ignore_pins,
+            overwrite_pins=overwrite_pins,
         )
         print(f"📝 Generated lock file for `{file}`: `{sublock_file}`")
         lock_files.append(sublock_file)
@@ -573,6 +714,8 @@ def conda_lock_command(
         depth=depth,
         conda_lock_file=conda_lock_output,
         skip_dependencies=skip_dependencies,
+        ignore_pins=ignore_pins,
+        overwrite_pins=overwrite_pins,
     )
     mismatches = _check_consistent_lock_files(
         global_lock_file=conda_lock_output,

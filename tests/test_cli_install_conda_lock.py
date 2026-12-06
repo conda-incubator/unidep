@@ -1,15 +1,19 @@
 """Tests for the `unidep._cli` module (installing conda environment from lock file)."""
 
+import json
 import subprocess
+import sys
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 import pytest
+from ruamel.yaml import YAML
 
 from unidep._cli import (
     CondaExecutable,
     _create_env_from_lock,
     _verify_conda_lock_installed,
+    main,
 )
 
 
@@ -165,3 +169,156 @@ def test_verify_conda_lock_installed_not_working(
         "❌ conda-lock is installed but not working correctly."
         in mock_print.call_args[0][0]
     )
+
+
+@pytest.fixture
+def partial_install(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Path, list[str]]:
+    (tmp_path / "requirements.yaml").write_text(
+        "pip_indices: ['https://user:${PARTIAL_TOKEN}@private.example/simple/']\n"
+        "dependencies:\n  - pip: Private_Pkg[extra] =2\n  - pip: public-helper\n",
+    )
+    (tmp_path / "setup.py").touch()
+    monkeypatch.setattr("unidep._cli.identify_current_platform", lambda: "linux-64")
+    monkeypatch.setattr("unidep._cli._maybe_exe", lambda exe: exe)
+    lock = tmp_path / "conda-lock.yml"
+    args = [
+        "unidep",
+        "install",
+        str(tmp_path),
+        "-f",
+        str(lock),
+        *"--conda-executable micromamba -n target".split(),
+    ]
+    return lock, args
+
+
+def _write_partial_lock(lock: Path, skipped_json: object) -> None:
+    custom = {"unidep.skipped_dependencies": skipped_json}
+    YAML().dump({"metadata": {"custom_metadata": custom}, "package": []}, lock)
+
+
+@pytest.mark.parametrize("malformed", ["not-json", "{}", '[" "]', "[1]", ["pkg"], None])
+def test_install_rejects_malformed_partial_lock(
+    partial_install: tuple[Path, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    mock_subprocess_run: Mock,
+    capsys: pytest.CaptureFixture[str],
+    malformed: object,
+) -> None:
+    lock, args = partial_install
+    _write_partial_lock(lock, malformed)
+    monkeypatch.setattr(sys, "argv", [*args, "--dry-run", "--skip-local"])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 1
+    error = capsys.readouterr().err
+    assert "unidep.skipped_dependencies" in error
+    assert "Regenerate the lock" in error
+    mock_subprocess_run.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "flag",
+    [
+        [],
+        ["--skip-pip"],
+        ["--skip-conda"],
+        ["--skip-dependency", "conda-alt"],
+        ["--no-dependencies"],
+    ],
+)
+def test_install_omitted_conda_winner(
+    partial_install: tuple[Path, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    mock_subprocess_run: Mock,
+    capsys: pytest.CaptureFixture[str],
+    flag: list[str],
+) -> None:
+    lock, args = partial_install
+    source = lock.with_name("requirements.yaml")
+    with source.open("a") as fp:
+        fp.write("  - conda: conda-alt\n    pip: pip-alt\n")
+    _write_partial_lock(lock, json.dumps(["private-pkg", "conda-alt", "pip-alt"]))
+    monkeypatch.setenv("PARTIAL_TOKEN", "fixture-token")
+    monkeypatch.setattr(sys, "argv", [*args, "--dry-run", "--no-uv", *flag])
+    if not flag or flag == ["--skip-pip"]:
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == 1
+        out, err = capsys.readouterr()
+        assert "conda-alt" in err
+        assert "linux-64" in err
+        assert "--skip-conda" in err
+        assert "Creating conda environment" not in out
+    else:
+        main()
+        out = capsys.readouterr().out
+        assert "Creating conda environment" in out
+        assert "Installing project" in out
+        assert ("Private_Pkg[extra] ==2" in out) == (flag != ["--no-dependencies"])
+        assert ("pip-alt" in out) == (flag[0] == "--skip-dependency")
+    mock_subprocess_run.assert_not_called()
+
+
+@pytest.mark.parametrize("installer", ["pip", "uv"])
+def test_partial_install_preflight_and_execution_order(
+    partial_install: tuple[Path, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    mock_subprocess_run: Mock,
+    capsys: pytest.CaptureFixture[str],
+    installer: str,
+) -> None:
+    lock, args = partial_install
+    _write_partial_lock(lock, '["private-pkg"]')
+    prefix = lock.parent / "target"
+    interpreter = prefix / ("python.exe" if sys.platform == "win32" else "bin/python")
+    interpreter.parent.mkdir(parents=True)
+    interpreter.touch()
+    python = str(interpreter)
+    create = ["micromamba", "create", "-f", str(lock), "--yes", "--name", "target"]
+
+    def find_prefix(_exe: str, _name: str) -> Path:
+        mock_subprocess_run.assert_called_once_with(create, check=True)
+        return prefix
+
+    monkeypatch.setattr("unidep._cli._conda_env_name_to_prefix", find_prefix)
+    monkeypatch.setattr("unidep._cli.shutil.which", lambda exe: exe)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [*args, "--editable", *(["--no-uv"] if installer == "pip" else [])],
+    )
+    monkeypatch.delenv("PARTIAL_TOKEN", raising=False)
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 1
+    assert "PARTIAL_TOKEN" in capsys.readouterr().err
+    mock_subprocess_run.assert_not_called()
+
+    monkeypatch.setenv("PARTIAL_TOKEN", "fixture-token")
+    main()
+    command = (
+        [python, "-m", "pip", "install"]
+        if installer == "pip"
+        else ["uv", "pip", "install", "--python", python]
+    )
+    run = [
+        "micromamba",
+        "run",
+        "--name",
+        "target",
+        *command,
+        "--index-url",
+        "https://user:fixture-token@private.example/simple/",
+    ]
+    assert mock_subprocess_run.call_args_list == [
+        call(create, check=True),
+        call([*run, "Private_Pkg[extra] ==2"], check=True),
+        call([*run, "--no-deps", "-e", str(lock.parent)], check=True),
+    ]
+    out = capsys.readouterr().out
+    assert "fixture-token" not in out
+    assert "***@private.example" in out

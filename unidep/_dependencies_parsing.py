@@ -24,12 +24,18 @@ from ruamel.yaml.comments import CommentedMap, CommentedSeq
 
 from unidep._conflicts import extract_version_operator
 from unidep._version import __version__
-from unidep.platform_definitions import Platform, Spec, platforms_from_selector
+from unidep.platform_definitions import (
+    CondaPip,
+    Platform,
+    Spec,
+    platforms_from_selector,
+)
 from unidep.utils import (
     LocalDependency,
     LocalDependencyUse,
     PathWithExtras,
     defaultdict_to_dict,
+    dependency_name_key,
     is_pip_installable,
     parse_folder_or_filename,
     parse_package_str,
@@ -127,8 +133,6 @@ def _parse_dependency(
         pin = pin_str or None
     if name in ignore_pins:
         pin = None
-    if name in skip_dependencies:
-        return []
     if name in overwrite_pins:
         pin = overwrite_pins[name]
     if marker:
@@ -137,12 +141,15 @@ def _parse_dependency(
     if comment and selector is None:
         selector = selector_from_comment(comment)
     identifier_hash = _identifier(identifier, selector)
-    if which == "both":
-        return [
-            Spec(name, "conda", pin, identifier_hash, selector),
-            Spec(name, "pip", pin, identifier_hash, selector),
-        ]
-    return [Spec(name, which, pin, identifier_hash, selector)]
+    managers: tuple[CondaPip, ...] = ("conda", "pip") if which == "both" else (which,)
+    return [
+        Spec(name, manager, pin, identifier_hash, selector)
+        for manager in managers
+        if not any(
+            dependency_name_key(name, manager) == dependency_name_key(skip, manager)
+            for skip in skip_dependencies
+        )
+    ]
 
 
 class DependencyOrigin(NamedTuple):

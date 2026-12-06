@@ -157,6 +157,7 @@ def create_conda_env_specification(  # noqa: C901, PLR0912, PLR0915
     platforms: Sequence[Platform] | None = None,
     selector: Literal["sel", "comment"] = "sel",
     pip_indices: Sequence[str] | None = None,
+    ensure_pip_platforms: Sequence[Platform] = (),
 ) -> CondaEnvironmentSpec:
     """Create a conda environment specification from dependency entries.
 
@@ -214,6 +215,11 @@ def create_conda_env_specification(  # noqa: C901, PLR0912, PLR0915
 
     entries = _as_dependency_entries(entries)
     conda, pip = _extract_conda_pip_dependencies(entries, resolved_platforms)
+    if ensure_pip_platforms:
+        pip_specs = conda.setdefault("pip", {})
+        if None not in pip_specs:
+            for target in ensure_pip_platforms:
+                pip_specs.setdefault(target, Spec("pip", "conda"))
     normalized_pip_indices = normalize_pip_indices(pip_indices)
 
     conda_deps = CommentedSeq()

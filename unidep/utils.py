@@ -16,7 +16,9 @@ import warnings
 from collections import defaultdict
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Literal, NamedTuple, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
+
+from packaging.utils import canonicalize_name
 
 from unidep._version import __version__
 from unidep.platform_definitions import (
@@ -27,6 +29,9 @@ from unidep.platform_definitions import (
     platforms_from_selector,
     validate_selector,
 )
+
+if TYPE_CHECKING:
+    from unidep.platform_definitions import CondaPip
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -248,6 +253,14 @@ def parse_package_str(package_str: str) -> ParsedPackageStr:
 
     msg = f"Invalid package string: '{package_str}'"
     raise ValueError(msg)
+
+
+def dependency_name_key(name: str, manager: CondaPip) -> str:
+    """Compare exact Conda names and canonical Pip names without extras."""
+    name = name.strip()
+    with contextlib.suppress(ValueError):  # Unmatched skip tokens need not be specs.
+        name = parse_package_str(name).name
+    return canonicalize_name(name.split("[", 1)[0]) if manager == "pip" else name
 
 
 def package_name_from_setup_cfg(file_path: Path) -> str:

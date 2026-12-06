@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional, cast
 
 from packaging.specifiers import InvalidSpecifier, Specifier
-from packaging.utils import canonicalize_name
 from packaging.version import Version
 
 from unidep._conflicts import (
@@ -16,7 +15,7 @@ from unidep._conflicts import (
     extract_version_operator,
 )
 from unidep.platform_definitions import PLATFORM_SELECTOR_MAP, CondaPip, Platform, Spec
-from unidep.utils import split_pip_marker
+from unidep.utils import dependency_name_key, split_pip_marker
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -37,6 +36,7 @@ class SourceRequirement:
     extras: tuple[str, ...]
     declared_platforms: tuple[Platform, ...] | None
     origin: DependencyOrigin
+    alternative: Spec | None
     marker: str = ""
 
 
@@ -348,8 +348,7 @@ def _entry_family_key(entry: DependencyEntry) -> FamilyKey:
     conda_name = entry.conda.name if entry.conda is not None else None
     pip_name = None
     if entry.pip is not None:
-        base_name, _extras = _parse_pip_name(entry.pip.name)
-        pip_name = canonicalize_name(base_name)
+        pip_name = dependency_name_key(entry.pip.name, "pip")
     return (conda_name, pip_name)
 
 
@@ -359,6 +358,7 @@ def _source_requirement_from_spec(
     family_key: FamilyKey,
     origin: DependencyOrigin,
     declared_platforms: tuple[Platform, ...] | None,
+    alternative: Spec | None,
 ) -> SourceRequirement:
     normalized_name: str
     marker = ""
@@ -367,7 +367,7 @@ def _source_requirement_from_spec(
             pin, marker = split_pip_marker(spec.pin)
             spec = spec._replace(pin=pin or None)
         base_name, extras = _parse_pip_name(spec.name)
-        normalized_name = canonicalize_name(base_name)
+        normalized_name = dependency_name_key(base_name, "pip")
     else:
         base_name = spec.name
         extras = ()
@@ -381,6 +381,7 @@ def _source_requirement_from_spec(
         extras=extras,
         declared_platforms=declared_platforms,
         origin=origin,
+        alternative=alternative,
         marker=marker,
     )
 
@@ -452,7 +453,7 @@ def _build_platform_candidates(
     components = _family_components(keys)
     grouped: dict[tuple[FamilyKey, TargetPlatform], list[SourceRequirement]] = {}
     for entry, family_key in zip(entries, keys):
-        for spec in (entry.conda, entry.pip):
+        for spec, alternative in ((entry.conda, entry.pip), (entry.pip, entry.conda)):
             if spec is None or (pip_only and spec.which == "conda"):
                 continue
             declared_platforms, targets = _entry_targets(
@@ -464,6 +465,7 @@ def _build_platform_candidates(
                 family_key=family_key,
                 origin=entry.origin,
                 declared_platforms=declared_platforms,
+                alternative=alternative,
             )
             for platform in targets:
                 key = (components[family_key], platform)

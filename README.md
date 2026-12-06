@@ -1042,6 +1042,17 @@ options:
 
 Use `unidep conda-lock` on one or multiple `requirements.yaml` files and output the conda-lock file.
 Optionally, when using a monorepo with multiple subpackages (with their own `requirements.yaml` files), generate a lock file for each subpackage.
+
+To defer a private pip dependency until install time, generate a partial lock:
+
+```bash
+unidep conda-lock --skip-dependency my-private-package
+unidep install . -f conda-lock.yml -n myenv
+# Or: unidep install-all -f conda-lock.yml -n myenv
+```
+
+UniDep installs the lock first, then installs omitted pip requirements from the active source files and requested extras. Those requirements are not locked: keep the source files available and set any credentials referenced by their `pip_indices` at install time. Use `--skip-pip`, `--skip-dependency NAME`, or `--no-dependencies` to opt out of pip repair. Omitted Conda requirements require regenerating the lock without those exclusions, or opting out with `--skip-conda`, `--skip-dependency NAME`, or `--no-dependencies`. Regenerate older partial locks to add the metadata needed for repair.
+
 See `unidep conda-lock -h` for more information:
 
 <!-- CODE:BASH:START -->

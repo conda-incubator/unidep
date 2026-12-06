@@ -85,6 +85,7 @@ def test_global_lock_validates_indices_before_writing_environment(
 ) -> None:
     if token_is_set:
         monkeypatch.setenv("UNIDEP_TEST_TOKEN", "example-secret")
+        (tmp_path / "conda-lock.yml").write_text("metadata: {}\n")
     else:
         monkeypatch.delenv("UNIDEP_TEST_TOKEN", raising=False)
     expected = (
