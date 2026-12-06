@@ -39,6 +39,7 @@ from unidep._dependencies_parsing import (
 from unidep._doctor import run_doctor_command
 from unidep._pip_indices import (
     MissingPipIndexEnvironmentVariablesError,
+    _validate_pip_indices_env_vars,
     build_pip_index_arguments,
     format_command_for_display,
     redact_command_for_exception,
@@ -1659,6 +1660,7 @@ def _merge_command(
     verbose: bool,
     optional_dependencies: list[str] | None = None,
     all_optional_dependencies: bool = False,
+    validate_pip_indices: bool = False,
 ) -> None:  # pragma: no cover
     # When using stdout, suppress verbose output
     verbose = verbose and not stdout
@@ -1706,6 +1708,8 @@ def _merge_command(
         platforms,
         selector=selector,
     )
+    if validate_pip_indices and env_spec.pip:
+        _validate_pip_indices_env_vars(env_spec.pip_indices)
     output_file = None if stdout else output
     write_conda_environment_file(env_spec, output_file, name, verbose=verbose)
     if output_file:

@@ -74,13 +74,26 @@ def test_merge_preserves_unset_indices_in_file_order(
     assert {"pip": ["private-package", "public-package"]} in spec["dependencies"]
 
 
-def test_global_lock_passes_unset_indices_to_conda_lock(
+@pytest.mark.parametrize("token_is_set", [False, True])
+def test_global_lock_validates_indices_before_writing_environment(
     index_projects: list[Path],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    token_is_set: bool,  # noqa: FBT001
 ) -> None:
-    monkeypatch.delenv("UNIDEP_TEST_TOKEN", raising=False)
-    with patch("unidep._conda_lock._run_conda_lock") as run:
+    if token_is_set:
+        monkeypatch.setenv("UNIDEP_TEST_TOKEN", "example-secret")
+    else:
+        monkeypatch.delenv("UNIDEP_TEST_TOKEN", raising=False)
+    expected = (
+        nullcontext()
+        if token_is_set
+        else pytest.raises(
+            MissingPipIndexEnvironmentVariablesError,
+            match="UNIDEP_TEST_TOKEN",
+        )
+    )
+    with patch("unidep._conda_lock._run_conda_lock") as run, expected:
         lock = _conda_lock_global(
             depth=1,
             directory=tmp_path,
@@ -95,7 +108,13 @@ def test_global_lock_passes_unset_indices_to_conda_lock(
             lockfile="conda-lock.yml",
         )
 
+    if not token_is_set:
+        run.assert_not_called()
+        assert not (tmp_path / "tmp.environment.yaml").exists()
+        return
+
     assert lock == tmp_path / "conda-lock.yml"
+    run.assert_called_once()
     environment, destination = run.call_args.args
     assert destination == lock
     assert yaml.safe_load(environment.read_text())["pip-repositories"] == [
