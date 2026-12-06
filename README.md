@@ -1160,8 +1160,9 @@ pixi run <cmd>
   my-pkg = { path = "./relative/path", editable = true }
   ```
 
-Each override is scoped to the same feature (or root) as its editable dependency, so transitive references can resolve to the local checkout.
-uv replaces matched requirements with the override, so extras requested transitively (such as `my-pkg[extra]`) are not automatically preserved.
+The override follows the editable dependency's root or feature scope, so transitive references can resolve to the local checkout.
+UniDep carries direct PyPI extras requested across all workspace platforms into each environment's overrides.
+uv replaces matched requirements with the override, so extras requested only transitively or only on a subset of platforms are not automatically preserved.
 
 In monorepo mode (multiple input files), UniDep builds feature sections per discovered project and composes environments from those features.
 

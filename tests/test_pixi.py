@@ -32,7 +32,6 @@ from unidep._pixi import (
     _parse_version_build,
     _unique_env_name,
     _unique_optional_feature_name,
-    _validate_environment_editables,
     _with_unique_order_paths,
     generate_pixi_toml,
 )
@@ -882,10 +881,11 @@ def test_pixi_single_file_includes_local_dependency_package_as_editable(
     overrides = {
         name: {"path": f"./{name}", "editable": True} for name in ("app", "lib", "leaf")
     }
+    overrides["lib"]["extras"] = ["extra"]
     assert data["pypi-options"]["dependency-overrides"] == overrides
     assert data["pypi-dependencies"] == {
         "app": overrides["app"],
-        "LIB": {**overrides["lib"], "extras": ["extra"]},
+        "LIB": overrides["lib"],
         "leaf": overrides["leaf"],
     }
 
@@ -3029,24 +3029,6 @@ def test_add_editable_local_dependencies_checks_paths(tmp_path: Path) -> None:
         _add_editable_local_dependencies(section, [second], output_file=output)
 
 
-def test_validate_environment_editables_respects_default_feature() -> None:
-    def _section(path: str) -> dict[str, Any]:
-        return {"pypi-options": {"dependency-overrides": {"pkg": {"path": path}}}}
-
-    data = {
-        **_section("./root"),
-        "feature": {"dev": _section("./dev"), "shared": _section("./root")},
-        "environments": {
-            "default": ["shared"],
-            "dev": {"features": ["dev"], "no-default-feature": True},
-        },
-    }
-    _validate_environment_editables(data)
-    del data["environments"]["dev"]["no-default-feature"]
-    with pytest.raises(ValueError, match=r"pkg.*environment 'dev'.*\./root.*\./dev"):
-        _validate_environment_editables(data)
-
-
 def test_unique_optional_feature_name_double_collision() -> None:
     taken: set[str] = {"feat-dev", "feat-dev-opt"}
     name = _unique_optional_feature_name(
@@ -3623,6 +3605,100 @@ def test_pixi_single_file_installable_optional_local_dep_not_in_root(
     assert "localdep" in dev_pypi, "optional local dep missing from dev feature"
     assert dev_pypi["localdep"]["editable"] is True
     assert data["feature"]["dev"]["pypi-options"]["dependency-overrides"] == dev_pypi
+
+
+@pytest.mark.parametrize("multi_file", [False, True])
+def test_pixi_optional_extra_on_default_editable(
+    tmp_path: Path,
+    *,
+    multi_file: bool,
+) -> None:
+    app = tmp_path / "app"
+    _make_local_checkout(app, "my-lib")
+    req = _write_file(
+        app / "requirements.yaml",
+        "platforms: [linux-64]\noptional_dependencies:\n  dev:\n    - pip: MY_LIB[fast]\n",
+    )
+    other = _write_file(tmp_path / "other.yaml", "dependencies: [numpy]\n")
+    roots = (req, other) if multi_file else (req,)
+    data = _generate_and_load(tmp_path / "pixi.toml", *roots)
+
+    dev = "app-dev" if multi_file else "dev"
+    base = data["feature"]["app"] if multi_file else data
+    bare = {"path": "./app", "editable": True}
+    assert base["pypi-options"]["dependency-overrides"] == {"my-lib": bare}
+    assert data["feature"][dev]["pypi-options"]["dependency-overrides"] == {
+        "my-lib": {**bare, "extras": ["fast"]},
+    }
+    assert data["environments"][dev][0] == dev
+    assert dev not in data["environments"]["default"]
+
+
+def test_pixi_target_only_extra_is_not_widened(tmp_path: Path) -> None:
+    app = tmp_path / "app"
+    _make_local_checkout(app, "my-lib")
+    req = _write_file(
+        app / "requirements.yaml",
+        """\
+        platforms: [linux-64, osx-64]
+        optional_dependencies:
+          dev:
+            - pip: my-lib[fast]  # [linux]
+        """,
+    )
+    data = _generate_and_load(tmp_path / "pixi.toml", req)
+    dev = data["feature"]["dev"]
+    linux_deps = dev["target"]["linux-64"]["pypi-dependencies"]
+    assert linux_deps["my-lib"]["extras"] == ["fast"]
+    assert "pypi-options" not in dev
+
+
+def test_pixi_all_combines_explicit_extras_without_leaking(tmp_path: Path) -> None:
+    _make_local_checkout(tmp_path / "lib", "my-lib")
+    req = _write_file(
+        tmp_path / "requirements.yaml",
+        """\
+        local_dependencies: [./lib]
+        dependencies:
+          - pip: my-lib[base]
+        optional_dependencies:
+          dev:
+            - pip: my-lib[fast]
+          docs:
+            - pip: my-lib[html]
+        """,
+    )
+    data = _generate_and_load(tmp_path / "pixi.toml", req)
+    for env_name, expected in (
+        ("dev", ["base", "fast"]),
+        ("docs", ["base", "html"]),
+        ("all", ["base", "fast", "html"]),
+    ):
+        first = data["environments"][env_name][0]
+        overrides = data["feature"][first]["pypi-options"]["dependency-overrides"]
+        assert overrides["my-lib"]["extras"] == expected
+    assert data["pypi-options"]["dependency-overrides"]["my-lib"]["extras"] == ["base"]
+
+
+def test_pixi_shared_feature_does_not_extend_editable_scope(tmp_path: Path) -> None:
+    lib = tmp_path / "lib"
+    _make_local_checkout(lib, "my-lib")
+    lib_req = _write_file(lib / "requirements.yaml", "dependencies: []\n")
+    app = _write_file(
+        tmp_path / "app.yaml",
+        "dependencies: [{pip: 'my-lib[fast]'}]\noptional_dependencies: {dev: [numpy]}\n",
+    )
+    data = _generate_and_load(tmp_path / "pixi.toml", app, lib_req)
+    features = data["feature"]
+    assert all(
+        "pypi-options" not in features[name] for name in data["environments"]["app-dev"]
+    )
+    first = data["environments"]["default"][0]
+    assert features[first]["pypi-options"]["dependency-overrides"]["my-lib"] == {
+        "path": "./lib",
+        "editable": True,
+        "extras": ["fast"],
+    }
 
 
 def test_pixi_optional_editable_conflicts_only_when_co_enabled(tmp_path: Path) -> None:

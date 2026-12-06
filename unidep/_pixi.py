@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 import sys
-from collections import Counter, deque
+from collections import ChainMap, Counter, defaultdict, deque
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
@@ -57,6 +57,8 @@ if TYPE_CHECKING:
         Optional[str],
         tuple[dict[str, VersionSpec], dict[str, VersionSpec]],
     ]
+
+    EditableOverrides: TypeAlias = dict[str, dict[str, Any]]
 
 
 def _parse_version_build(pin: str | None) -> str | dict[str, str]:
@@ -290,7 +292,7 @@ def _add_editable_local_dependencies(
             "dependency-overrides",
             {},
         )
-        other_path = overrides.setdefault(override_key, editable)["path"]
+        other_path = overrides.get(override_key, editable)["path"]
         if other_path != path:
             msg = (
                 f"Conflicting editable paths for '{override_key}': "
@@ -307,29 +309,121 @@ def _add_editable_local_dependencies(
         if isinstance(existing, dict) and "extras" in existing:
             editable = {**editable, "extras": existing["extras"]}
         dependencies[direct_key] = editable
+        overrides[override_key] = dict(editable)
 
 
-def _validate_environment_editables(pixi_data: dict[str, Any]) -> None:
-    """Reject different checkouts of one package in the same Pixi environment."""
+def _editable_overrides(section: dict[str, Any]) -> EditableOverrides:
+    return section.get("pypi-options", {}).get("dependency-overrides", {})
+
+
+def _direct_pypi_extras(
+    section: dict[str, Any],
+    platforms: Sequence[str],
+) -> dict[str, set[str]]:
+    def _requests(scope: dict[str, Any]) -> dict[str, set[str]]:
+        result: dict[str, set[str]] = defaultdict(set)
+        for key, dep in scope.get("pypi-dependencies", {}).items():
+            if isinstance(dep, dict) and (extras := dep.get("extras")):
+                result[canonicalize_name(key)].update(extras)
+        return result
+
+    extras = _requests(section)
+    if targets := section.get("target"):
+        # Pixi overrides are feature-wide, not target-specific.
+        requests = [_requests(targets.get(platform, {})) for platform in platforms]
+        for key, first in requests[0].items():
+            common = first.intersection(*(scope.get(key, ()) for scope in requests[1:]))
+            if common:
+                extras[key].update(common)
+    return extras
+
+
+def _validate_environment_editables(
+    pixi_data: dict[str, Any],
+) -> dict[str, EditableOverrides]:
+    """Reject conflicting checkouts and collect explicit extras per environment."""
     features = pixi_data.get("feature", {})
-    for env_name, env in pixi_data.get("environments", {"default": []}).items():
-        feature_names = env.get("features", []) if isinstance(env, dict) else env
-        sections = [features[name] for name in feature_names]
-        if not isinstance(env, dict) or not env.get("no-default-feature", False):
-            sections.insert(0, pixi_data)
-
-        paths: dict[str, str] = {}
-        for section in sections:
-            overrides = section.get("pypi-options", {}).get("dependency-overrides", {})
-            for package, spec in overrides.items():
+    platforms = pixi_data["workspace"]["platforms"]
+    by_env: dict[str, EditableOverrides] = {}
+    for env_name, names in pixi_data.get("environments", {"default": []}).items():
+        editables: EditableOverrides = {}
+        extras: dict[str, set[str]] = defaultdict(set)
+        for section in [pixi_data, *(features[name] for name in names)]:
+            for package, spec in _editable_overrides(section).items():
                 path = spec["path"]
-                other_path = paths.setdefault(package, path)
+                other_path = editables.setdefault(package, spec)["path"]
                 if other_path != path:
                     msg = (
                         f"Conflicting editable paths for '{package}' in environment "
                         f"'{env_name}': {other_path!r} and {path!r}"
                     )
                     raise ValueError(msg)
+            for package, requested in _direct_pypi_extras(section, platforms).items():
+                extras[package].update(requested)
+
+        for package in editables.keys() & extras.keys():
+            editables[package] = {
+                **editables[package],
+                "extras": sorted(extras[package]),
+            }
+        by_env[env_name] = editables
+    return by_env
+
+
+def _preserve_feature_editable_extras(
+    pixi_data: dict[str, Any],
+    editables_by_env: dict[str, EditableOverrides],
+) -> None:
+    """Keep explicit extras on the override Pixi actually uses in each environment."""
+    environments = pixi_data.get("environments", {})
+    features = pixi_data.get("feature", {})
+    platforms = pixi_data["workspace"]["platforms"]
+    scopes_by_feature = defaultdict(list)
+    for env_name, names in environments.items():
+        for name in names:
+            scopes_by_feature[name].append(editables_by_env[env_name])
+
+    for name, scopes in scopes_by_feature.items():
+        section = features[name]
+        for package in _direct_pypi_extras(section, platforms):
+            variants = [scope.get(package, {}) for scope in scopes]
+            paths = {variant.get("path") for variant in variants}
+            # Don't extend an editable into a scope without the same checkout.
+            if None in paths or len(paths) != 1:
+                continue
+            extras = set(variants[0]["extras"]).intersection(
+                *(variant["extras"] for variant in variants[1:]),
+            )
+            section.setdefault("pypi-options", {}).setdefault(
+                "dependency-overrides",
+                {},
+            )[package] = {**variants[0], "extras": sorted(extras)}
+
+    for env_name, names in environments.items():
+        wanted = editables_by_env[env_name]
+        active = {name: _editable_overrides(features[name]) for name in names}
+        # Pixi uses the first named feature's override, then the root as fallback.
+        effective = ChainMap(*active.values(), _editable_overrides(pixi_data))
+        missing = {
+            key: spec for key, spec in wanted.items() if effective.get(key) != spec
+        }
+        if not missing:
+            continue
+        for name, overrides in active.items():
+            if all(overrides.get(key) == spec for key, spec in missing.items()) and all(
+                wanted[key] == spec for key, spec in overrides.items()
+            ):
+                names.remove(name)
+                break
+        else:
+            # An aggregate or shared feature may need environment-specific extras.
+            name = _unique_optional_feature_name(
+                parent_feature=env_name,
+                group_name="editable-extras",
+                taken_names=set(features),
+            )
+            features[name] = {"pypi-options": {"dependency-overrides": missing}}
+        names.insert(0, name)
 
 
 def _unmanaged_installable_local_project_dir(
@@ -1179,7 +1273,8 @@ def generate_pixi_toml(
     # Filter target sections to only include platforms in the project's platforms list
     _filter_targets_by_platforms(pixi_data, set(final_platforms))
 
-    _validate_environment_editables(pixi_data)
+    editables_by_env = _validate_environment_editables(pixi_data)
+    _preserve_feature_editable_extras(pixi_data, editables_by_env)
     _write_pixi_toml(pixi_data, output_file, verbose=verbose)
 
 
