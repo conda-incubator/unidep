@@ -10,6 +10,7 @@ from unittest.mock import patch
 import pytest
 
 from unidep import _dependencies_parsing as parsing
+from unidep import _pixi as pixi
 from unidep import parse_local_dependencies, parse_requirements
 
 from .helpers import maybe_as_toml
@@ -660,3 +661,41 @@ def test_explicit_root_extra_and_nested_extra_both_emit_their_fallback(
     parsed = parse_requirements(*roots)
     assert set(parsed.requirements) == {"vendor-runtime"}
     assert set(parsed.optional_dependencies["dev"]) == {"vendor-runtime"}
+
+
+@pytest.mark.parametrize("operation", ["requirements", "local", "pixi"])
+def test_extra_diamonds_do_not_rewalk_equivalent_scopes(
+    tmp_path: Path,
+    operation: str,
+) -> None:
+    size = 16
+    projects = []
+    for i in range(size):
+        project = tmp_path / f"p{i}"
+        project.mkdir()
+        req = project / "requirements.yaml"
+        children = ", ".join(f"'../p{j}[dev]'" for j in range(max(0, i - 2), i))
+        req.write_text(
+            f"dependencies: [pkg{i}]\noptional_dependencies: {{dev: [{children}]}}\n",
+        )
+        projects.append(req)
+    root = Path(f"{projects[-1]}[dev]")
+
+    if operation == "pixi":
+        with patch.object(pixi, "_load", wraps=pixi._load) as load:
+            graph = pixi._discover_local_dependency_graph([root])
+        assert {node.path for node in graph.discovered} == set(projects)
+    else:
+        with patch.object(parsing, "_load", wraps=parsing._load) as load:
+            if operation == "requirements":
+                result = parse_requirements(root)
+                assert len(result.dependency_entries) == size
+            else:
+                result_paths = parse_local_dependencies(
+                    root,
+                    check_pip_installable=False,
+                )
+                assert set(result_paths[projects[-1].parent]) == {
+                    req.parent for req in projects[:-1]
+                }
+    assert load.call_count <= 2 * size + 2

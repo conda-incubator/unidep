@@ -44,6 +44,10 @@ if TYPE_CHECKING:
     from typing import Literal, Optional
 
     _TraversalKey = tuple[Path, Optional[str], int]
+    _ExtraScopes = dict[
+        tuple[Path, str, frozenset[tuple[Path, str, Optional[str]]]],
+        int,
+    ]
 
 
 if sys.version_info >= (3, 11):
@@ -190,7 +194,6 @@ class _LocalDependencyScope(NamedTuple):
     dependencies: list[LocalDependency]
     overrides: dict[Path, LocalDependency]
     scope_id: int = 0
-    active_groups: frozenset[tuple[Path, str]] = frozenset()
 
 
 class _LoadedRequirementData(NamedTuple):
@@ -476,7 +479,7 @@ def _update_data_structures(
     yaml: YAML,
     is_nested: bool,
     local_scope: _LocalDependencyScope,
-    scope_ids: Iterator[int],
+    extra_scopes: _ExtraScopes,
     local_dependency_chain: tuple[Path, ...] = (),
     include_local_dependencies: bool = True,
     root_local_scopes: dict[str | None, _LocalDependencyScope] | None = None,
@@ -513,23 +516,19 @@ def _update_data_structures(
 
     # An already-emitted file can have different local edges in a new scope.
     # Root extras also emit into a different destination than nested extras.
-    scope_id = local_scope.scope_id
-    if is_nested:
-        optional_groups = {
-            group: deps
-            for group, deps in optional_groups.items()
-            if (resolved, group, scope_id) not in traversed
-        }
     for group, scope in _scoped_local_dependencies(
         data,
         optional_groups,
         path=path,
         local_scope=local_scope,
-        scope_ids=scope_ids,
-        include_base=(resolved, None, scope_id) not in traversed,
+        extra_scopes=extra_scopes,
+        include_base=(resolved, None, local_scope.scope_id) not in traversed,
     ):
         if group is None or is_nested:
-            traversed.add((resolved, group, scope_id))
+            key = (resolved, group, scope.scope_id)
+            if key in traversed:
+                continue
+            traversed.add(key)
         if root_local_scopes is not None:
             root_local_scopes[group] = scope._replace(overrides=scope.overrides.copy())
         for effective_local_dep in scope.dependencies:
@@ -551,7 +550,7 @@ def _update_data_structures(
                     traversed=traversed,
                     yaml=yaml,
                     local_scope=scope,
-                    scope_ids=scope_ids,
+                    extra_scopes=extra_scopes,
                     local_dependency_chain=(*local_dependency_chain, resolved),
                     verbose=verbose,
                 )
@@ -634,7 +633,7 @@ def _scoped_local_dependencies(
     *,
     path: Path,
     local_scope: _LocalDependencyScope,
-    scope_ids: Iterator[int],
+    extra_scopes: _ExtraScopes,
     include_base: bool = True,
 ) -> Iterator[tuple[str | None, _LocalDependencyScope]]:
     """Resolve base deps in the current scope and isolate every extra."""
@@ -651,24 +650,19 @@ def _scoped_local_dependencies(
             ),
         )
     for group, deps in optional_groups.items():
-        key = (path.resolve(), group)
-        # A cycle must not keep re-entering the same extra with a fresh ID.
-        if key in local_scope.active_groups:
-            continue
         group_overrides = overrides.copy()
-        yield (
-            group,
-            _LocalDependencyScope(
-                _effective_local_dependencies(
-                    _optional_local_dependencies(deps),
-                    base_dir=path.parent,
-                    overrides=group_overrides,
-                ),
-                group_overrides,
-                next(scope_ids),
-                local_scope.active_groups | {key},
-            ),
+        group_deps = _effective_local_dependencies(
+            _optional_local_dependencies(deps),
+            base_dir=path.parent,
+            overrides=group_overrides,
         )
+        # Equivalent extra scopes can meet through different parent paths.
+        override_key = frozenset(
+            (p, dep.use, dep.pypi) for p, dep in group_overrides.items()
+        )
+        scope_key = (path.resolve(), group, override_key)
+        scope_id = extra_scopes.setdefault(scope_key, len(extra_scopes) + 1)
+        yield group, _LocalDependencyScope(group_deps, group_overrides, scope_id)
 
 
 def _add_local_dependencies(
@@ -680,7 +674,7 @@ def _add_local_dependencies(
     traversed: set[_TraversalKey],
     yaml: YAML,
     local_scope: _LocalDependencyScope,
-    scope_ids: Iterator[int],
+    extra_scopes: _ExtraScopes,
     local_dependency_chain: tuple[Path, ...] = (),
     verbose: bool = False,
 ) -> None:
@@ -710,7 +704,7 @@ def _add_local_dependencies(
         verbose=verbose,
         is_nested=True,
         local_scope=local_scope,
-        scope_ids=scope_ids,
+        extra_scopes=extra_scopes,
         local_dependency_chain=local_dependency_chain,
     )
 
@@ -782,7 +776,7 @@ def _parse_requirements_internal(
     seen: dict[Path, set[str]] = {}
     traversed: set[_TraversalKey] = set()
     local_scope = _LocalDependencyScope([], dict(inherited_local_overrides or {}))
-    scope_ids = count(1)
+    extra_scopes: _ExtraScopes = {}
     yaml = YAML(typ="rt")  # Might be unused if all are TOML files
     for path_with_extras in paths_with_extras:
         _update_data_structures(
@@ -794,7 +788,7 @@ def _parse_requirements_internal(
             verbose=verbose,
             is_nested=False,
             local_scope=local_scope,
-            scope_ids=scope_ids,
+            extra_scopes=extra_scopes,
             include_local_dependencies=include_local_dependencies,
             root_local_scopes=root_local_scopes,
         )
@@ -1019,7 +1013,7 @@ def _extract_local_dependencies(  # noqa: PLR0912
     raise_if_missing: bool = True,
     warn_non_managed: bool = True,
     local_scope: _LocalDependencyScope,
-    scope_ids: Iterator[int],
+    extra_scopes: _ExtraScopes,
 ) -> None:
     key = (path_with_extras.resolved(), local_scope.scope_id)
     if key in processed:
@@ -1033,7 +1027,7 @@ def _extract_local_dependencies(  # noqa: PLR0912
         _selected_optional_groups(data, extras),
         path=path,
         local_scope=local_scope,
-        scope_ids=scope_ids,
+        extra_scopes=extra_scopes,
     )
     for effective_local_dep, child_scope in (
         (dep, scope) for _, scope in scoped_dependencies for dep in scope.dependencies
@@ -1115,7 +1109,7 @@ def _extract_local_dependencies(  # noqa: PLR0912
             raise_if_missing=raise_if_missing,
             warn_non_managed=warn_non_managed,
             local_scope=child_scope,
-            scope_ids=scope_ids,
+            extra_scopes=extra_scopes,
         )
 
 
@@ -1135,7 +1129,7 @@ def parse_local_dependencies(
     """  # noqa: E501
     dependencies: dict[str, set[str]] = defaultdict(set)
     local_scope = _LocalDependencyScope([], {})
-    scope_ids = count(1)
+    extra_scopes: _ExtraScopes = {}
 
     for p in paths:
         if verbose:
@@ -1151,7 +1145,7 @@ def parse_local_dependencies(
             raise_if_missing=raise_if_missing,
             warn_non_managed=warn_non_managed,
             local_scope=local_scope,
-            scope_ids=scope_ids,
+            extra_scopes=extra_scopes,
         )
 
     return {

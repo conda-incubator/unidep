@@ -7,7 +7,6 @@ import re
 import sys
 from collections import Counter, deque
 from collections.abc import Mapping, Sequence
-from itertools import count
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 
@@ -36,10 +35,9 @@ from unidep.utils import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
     from typing import Optional, Union
 
-    from unidep._dependencies_parsing import ParsedRequirements
+    from unidep._dependencies_parsing import ParsedRequirements, _ExtraScopes
     from unidep.platform_definitions import Spec
 
     if sys.version_info >= (3, 10):
@@ -323,7 +321,7 @@ def _walk_local_scope(
     root: PathWithExtras,
     root_scope: _LocalDependencyScope,
     yaml: YAML,
-    scope_ids: Iterator[int],
+    extra_scopes: _ExtraScopes,
 ) -> tuple[list[PathWithExtras], list[Path]]:
     """Collect reachable managed and unmanaged projects in one override scope."""
     queue: deque[tuple[PathWithExtras, _LocalDependencyScope]] = deque()
@@ -362,7 +360,7 @@ def _walk_local_scope(
             _selected_optional_groups(data, node.extras),
             path=node.path,
             local_scope=local_scope,
-            scope_ids=scope_ids,
+            extra_scopes=extra_scopes,
         ):
             _enqueue(node, scope)
     return list(nodes), list(unmanaged_nodes)
@@ -374,7 +372,7 @@ def _discover_local_dependency_graph(
     """Collect transitive local dependencies separately for each root and extra."""
     yaml = YAML(typ="rt")
     base_scope = _LocalDependencyScope([], {})
-    scope_ids = count(1)
+    extra_scopes: _ExtraScopes = {}
     roots = [
         parse_folder_or_filename(req_file).canonicalized()
         for req_file in requirements_files
@@ -403,9 +401,9 @@ def _discover_local_dependency_graph(
             data.get("optional_dependencies", {}),
             path=root.path,
             local_scope=base_scope,
-            scope_ids=scope_ids,
+            extra_scopes=extra_scopes,
         ):
-            nodes, unmanaged = _walk_local_scope(root, scope, yaml, scope_ids)
+            nodes, unmanaged = _walk_local_scope(root, scope, yaml, extra_scopes)
             discovered.update(dict.fromkeys(nodes))
             if group is None or group in selected_groups:
                 required.extend(nodes)
