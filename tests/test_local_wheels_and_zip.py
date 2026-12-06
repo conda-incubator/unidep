@@ -205,3 +205,15 @@ def test_nested_local_dependencies_with_wheel(
             project3.resolve(),
         ],
     }
+
+
+@pytest.mark.parametrize("suffix", ["whl", "zip"])
+def test_missing_local_archive_respects_raise_if_missing(
+    tmp_path: Path,
+    suffix: str,
+) -> None:
+    root = tmp_path / "requirements.yaml"
+    root.write_text(f"local_dependencies: [./missing.{suffix}]\n")
+    with pytest.raises(FileNotFoundError, match=r"missing\." + suffix):
+        parse_local_dependencies(root)
+    assert parse_local_dependencies(root, raise_if_missing=False) == {}

@@ -61,9 +61,8 @@ def test_circular_local_dependencies(
     # Only convert r1 to toml, not r2, because we want to test that
     with pytest.warns(DeprecationWarning, match="is deprecated since 0.42.0"):
         requirements = parse_requirements(r1, r2, verbose=False)
-    # Both will be duplicated because of the circular dependency
-    # but `resolve_conflicts` will remove the duplicates
-    assert len(requirements.requirements["adaptive"]) == 4
+    # Each project contributes its base requirements only once, even in a cycle.
+    assert len(requirements.requirements["adaptive"]) == 2
     assert len(requirements.requirements["adaptive-scheduler"]) == 2
     resolved = resolve_conflicts(requirements.requirements, requirements.platforms)
     assert len(resolved["adaptive"]) == 1
@@ -591,3 +590,20 @@ def test_parse_requirements_unmanaged_local_dependency(tmp_path: Path) -> None:
     result = parse_requirements(req, verbose=False)
     # Parsing succeeds; unmanaged dep is silently skipped
     assert "numpy" in result.requirements
+
+
+def test_selected_root_extra_skip_does_not_remove_base_install_target(
+    tmp_path: Path,
+) -> None:
+    child = tmp_path / "child"
+    child.mkdir()
+    (child / "setup.py").write_text(
+        "from setuptools import setup\nsetup(name='child')\n",
+    )
+    (child / "requirements.yaml").write_text("dependencies: [numpy]\n")
+    root = tmp_path / "requirements.yaml"
+    root.write_text(
+        "local_dependencies: [./child]\n"
+        "optional_dependencies: {dev: [{local: ./child, use: skip}]}\n",
+    )
+    assert parse_local_dependencies(Path(f"{root}[dev]")) == {tmp_path: [child]}

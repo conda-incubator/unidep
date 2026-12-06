@@ -14,6 +14,7 @@ import re
 import sys
 import warnings
 from collections import defaultdict
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, cast
 
@@ -185,6 +186,29 @@ def build_pep508_environment_marker(
         if platform in PEP508_MARKERS
     ]
     return " or ".join(environment_markers)
+
+
+# Match either a full PEP 508 direct reference or the pin text starting at '@'.
+_DIRECT_PIP_REFERENCE = re.compile(r"^\s*(?:[\w.-]+(?:\s*\[[^\]]*\])?\s*)?@")
+
+
+def split_pip_marker(requirement: str) -> tuple[str, str]:
+    """Split a PEP 508 marker from a requirement or its pin text."""
+    # URLs can contain semicolons; only whitespace can terminate a direct URL.
+    separator = r"\s+;" if _DIRECT_PIP_REFERENCE.match(requirement) else ";"
+    head, *markers = re.split(separator, requirement, maxsplit=1)
+    return head.rstrip(), "".join(markers).strip()
+
+
+def format_pip_requirement(requirement: str, platform_marker: str = "") -> str:
+    """Render a pip requirement, intersecting its marker with the platform scope."""
+    head, marker = split_pip_marker(requirement)
+    if marker and platform_marker:
+        marker = f"({marker}) and ({platform_marker})"
+    if marker := marker or platform_marker:
+        separator = " ; " if _DIRECT_PIP_REFERENCE.match(head) else "; "
+        return f"{head}{separator}{marker}"
+    return head
 
 
 class ParsedPackageStr(NamedTuple):
@@ -378,7 +402,11 @@ def unidep_configured_in_toml(path: Path) -> bool:
     """Check if dependencies are specified in pyproject.toml."""
     with path.open("rb") as f:
         data = tomllib.load(f)
-    return bool(data.get("tool", {}).get("unidep", {}))
+    tool = data.get("tool", {})
+    if not isinstance(tool, Mapping):
+        msg = f"`[tool]` in `{path}` must be a mapping."
+        raise ValueError(msg)  # noqa: TRY004 - Invalid configuration content.
+    return bool(tool.get("unidep", {}))
 
 
 def split_path_and_extras(input_str: str | Path) -> tuple[Path, list[str]]:
@@ -430,7 +458,7 @@ class PathWithExtras(NamedTuple):
 
     def __hash__(self) -> int:
         """Hash the path and extras."""
-        return hash((self.path, tuple(sorted(self.extras))))
+        return hash((self.path, tuple(sorted(set(self.extras)))))
 
     def __eq__(self, other: object) -> bool:
         """Check if two `PathWithExtras` are equal."""
