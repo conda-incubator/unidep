@@ -1151,11 +1151,19 @@ pixi run <cmd>
 - PyPI deps in `[pypi-dependencies]`
 - Selector/platform-specific deps in `[target.<platform>.dependencies]` and/or `[target.<platform>.pypi-dependencies]`
 - Optional dependency groups as Pixi features (`[feature.<group>.*]`)
-- Local installable projects as editable path deps:
+- Local installable projects as editable path deps with matching overrides (requires Pixi >= 0.50.0):
   ```toml
   [pypi-dependencies]
   my_pkg = { path = "./relative/path", editable = true }
+
+  [pypi-options.dependency-overrides]
+  my-pkg = { path = "./relative/path", editable = true }
   ```
+
+The override follows the editable dependency's root or feature scope, so transitive references can resolve to the local checkout.
+If a consumer's package metadata pins a version incompatible with the checkout, `pixi install --locked` requires Pixi >= 0.54.0.
+UniDep carries explicitly requested extras into each environment's overrides. Since Pixi overrides apply to all platforms in a feature, UniDep leaves out the override if those extras differ by platform or the editable isn't active on every platform.
+uv replaces matched requirements with the override. Extras requested only in transitive package metadata aren't visible to UniDep; declare them directly with `pip: pkg[extra]` or `local_dependencies: ["../pkg[extra]"]` to preserve them.
 
 In monorepo mode (multiple input files), UniDep builds feature sections per discovered project and composes environments from those features.
 

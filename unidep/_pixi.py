@@ -5,11 +5,12 @@ from __future__ import annotations
 import os
 import re
 import sys
-from collections import Counter, deque
+from collections import ChainMap, Counter, defaultdict, deque
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 
+from packaging.utils import canonicalize_name
 from ruamel.yaml import YAML
 
 from unidep._dependencies_parsing import (
@@ -56,6 +57,8 @@ if TYPE_CHECKING:
         Optional[str],
         tuple[dict[str, VersionSpec], dict[str, VersionSpec]],
     ]
+
+    EditableOverrides: TypeAlias = dict[str, dict[str, Any]]
 
 
 def _parse_version_build(pin: str | None) -> str | dict[str, str]:
@@ -243,66 +246,230 @@ def _editable_dependency_path(req_dir: Path, output_file: str | Path | None) -> 
     return f"./{rel_path}"
 
 
-def _with_unique_order_paths(items: Sequence[Path]) -> list[Path]:
-    """Return unique paths while preserving order."""
-    unique_items: list[Path] = []
-    seen: set[Path] = set()
-    for item in items:
-        resolved = item.resolve()
-        if resolved in seen:
-            continue
-        seen.add(resolved)
-        unique_items.append(item)
-    return unique_items
+def _local_extras_by_path(projects: Sequence[PathWithExtras]) -> dict[Path, set[str]]:
+    extras_by_path: dict[Path, set[str]] = defaultdict(set)
+    for path, extras in projects:
+        # '*' selects UniDep groups; it isn't a PyPI extra name.
+        extras_by_path[path.resolve()].update(extra for extra in extras if extra != "*")
+    return extras_by_path
 
 
 def _add_editable_local_dependencies(
     section: dict[str, Any],
-    local_projects: Sequence[Path],
+    local_projects: Mapping[Path, set[str]],
     *,
     output_file: str | Path | None,
-    exclude: set[Path] | None = None,
+    exclude: Mapping[Path, set[str]] | None = None,
 ) -> None:
-    """Add local projects to a pixi section as editable pip dependencies.
+    """Add local projects as editable PyPI dependencies.
 
     Parameters
     ----------
     section
-        The pixi data dict to add ``pypi-dependencies`` entries to.
+        The pixi data dict to add dependencies to.
     local_projects
-        Directories of installable Python projects.
+        Resolved project directories and their requested extras.
     output_file
         Path to the generated pixi.toml (used to compute relative paths).
     exclude
-        Resolved paths to skip (used to avoid duplicating editables that
-        already appear in a parent/base section).
+        Projects and extras already supplied by a parent/base section.
 
     """
-    unique_projects = _with_unique_order_paths(list(local_projects))
-    if not unique_projects:
+    for project_dir, requested in local_projects.items():
+        extras = requested
+        if exclude and project_dir in exclude:
+            extras = extras - exclude[project_dir]
+            if not extras:
+                continue
+        direct_key = _get_package_name(project_dir)
+        package = canonicalize_name(direct_key)
+        path = _editable_dependency_path(project_dir, output_file)
+        editable = {"path": path, "editable": True}
+        dependencies = section.setdefault("pypi-dependencies", {})
+        direct_key = next(
+            (key for key in dependencies if canonicalize_name(key) == package),
+            direct_key,
+        )
+        existing = dependencies.get(direct_key)
+        if isinstance(existing, dict):
+            if existing.get("editable") and (other_path := existing["path"]) != path:
+                msg = (
+                    f"Conflicting editable paths for '{package}': "
+                    f"{other_path!r} and {path!r}"
+                )
+                raise ValueError(msg)
+            extras = extras.union(existing.get("extras", ()))
+        if extras:
+            editable["extras"] = sorted(extras)
+        dependencies[direct_key] = editable
+
+
+def _write_editable_overrides(
+    section: dict[str, Any],
+    overrides: EditableOverrides,
+) -> None:
+    if overrides:
+        section["pypi-options"] = {"dependency-overrides": overrides}
+
+
+def _pypi_dependencies(section: dict[str, Any]) -> dict[str, VersionSpec]:
+    return {
+        canonicalize_name(key): dep
+        for key, dep in section.get("pypi-dependencies", {}).items()
+    }
+
+
+def _editable_pypi_specs(dependencies: Mapping[str, VersionSpec]) -> EditableOverrides:
+    return {
+        key: dep
+        for key, dep in dependencies.items()
+        if isinstance(dep, dict) and dep.get("editable")
+    }
+
+
+def _pypi_extras(dependencies: Sequence[dict[str, VersionSpec]]) -> dict[str, set[str]]:
+    result: dict[str, set[str]] = defaultdict(set)
+    for deps in dependencies:
+        for key, dep in deps.items():
+            if isinstance(dep, dict) and (extras := dep.get("extras")):
+                result[key].update(extras)
+    return result
+
+
+def _environment_editable_overrides(
+    env_name: str,
+    sections: Sequence[dict[str, Any]],
+    platforms: Sequence[str],
+) -> EditableOverrides:
+    """Collect overrides whose paths and extras agree across the environment."""
+    by_platform: list[EditableOverrides] = []
+    for platform in platforms:
+        # A target requirement replaces the base requirement in its own feature.
+        effective = [
+            _pypi_dependencies(section)
+            | _pypi_dependencies(section.get("target", {}).get(platform, {}))
+            for section in sections
+        ]
+        editables: EditableOverrides = {}
+        for deps in effective:
+            for package, spec in _editable_pypi_specs(deps).items():
+                path = spec["path"]
+                override = {"path": path, "editable": True}
+                other_path = editables.setdefault(package, override)["path"]
+                if other_path != path:
+                    msg = (
+                        f"Conflicting editable paths for '{package}' in environment "
+                        f"'{env_name}': {other_path!r} and {path!r}"
+                    )
+                    raise ValueError(msg)
+
+        requests = _pypi_extras(effective)
+        for package in editables.keys() & requests.keys():
+            editables[package]["extras"] = sorted(requests[package])
+        by_platform.append(editables)
+
+    # Overrides are feature-wide: the same checkout and extras must apply everywhere.
+    return {
+        package: spec
+        for package, spec in by_platform[0].items()
+        if all(editables.get(package) == spec for editables in by_platform[1:])
+    }
+
+
+def _finalize_editable_overrides(pixi_data: dict[str, Any]) -> None:
+    """Scope automatic overrides without changing existing feature precedence.
+
+    Reuse existing scopes where safe; the final missing pass supplies any
+    environment-specific overrides that don't fit those scopes.
+    """
+    features: dict[str, dict[str, Any]] = pixi_data.get("feature", {})
+    environments: dict[str, list[str]] = pixi_data.get("environments") or {}
+    platforms = pixi_data["workspace"]["platforms"]
+    sections: dict[str | None, dict[str, Any]] = dict(features.items())
+    sections[None] = pixi_data
+    overrides = {
+        name: _editable_pypi_specs(_pypi_dependencies(section))
+        for name, section in sections.items()
+    }
+    if not any(overrides.values()):
         return
-    for project_dir in unique_projects:
-        if exclude and project_dir.resolve() in exclude:
-            continue
-        package_name = _get_package_name(project_dir)
-        section.setdefault("pypi-dependencies", {})[package_name] = {
-            "path": _editable_dependency_path(project_dir, output_file),
-            "editable": True,
+    if not environments:
+        _write_editable_overrides(
+            pixi_data,
+            _environment_editable_overrides("default", [pixi_data], platforms),
+        )
+        return
+
+    wanted: dict[str, EditableOverrides] = {}
+    uses: dict[str, list[tuple[str, list[str]]]] = defaultdict(list)
+
+    for env_name, names in environments.items():
+        wanted[env_name] = _environment_editable_overrides(
+            env_name,
+            [pixi_data, *(features[name] for name in names)],
+            platforms,
+        )
+        for index, name in enumerate(names):
+            uses[name].append((env_name, names[:index]))
+
+    # An override in a shared section cannot be disabled in just one environment.
+    for scope, specs in overrides.items():
+        active_in = (
+            environments if scope is None else [env for env, _ in uses.get(scope, [])]
+        )
+        overrides[scope] = {
+            key: spec
+            for key, spec in specs.items()
+            if all(key in wanted[env_name] for env_name in active_in)
         }
 
+    for name, contexts in uses.items():
+        section = features[name]
+        scopes = [section, *section.get("target", {}).values()]
+        requests = _pypi_extras([_pypi_dependencies(scope) for scope in scopes])
+        for package in sorted(overrides[name].keys() | requests.keys()):
+            spec = wanted[contexts[0][0]].get(package)
+            if spec is not None and all(
+                wanted[env_name].get(package) == spec
+                and not any(package in overrides[prior] for prior in preceding)
+                for env_name, preceding in contexts
+            ):
+                overrides[name][package] = spec
 
-def _unmanaged_installable_local_project_dir(
+    for scope, section in sections.items():
+        _write_editable_overrides(section, overrides[scope])
+
+    for env_name, names in environments.items():
+        effective = ChainMap(*(overrides[name] for name in names), overrides[None])
+        missing = {
+            key: spec
+            for key, spec in wanted[env_name].items()
+            if effective.get(key) != spec
+        }
+        if missing:
+            name = _unique_optional_feature_name(
+                parent_feature=env_name,
+                group_name="editable-extras",
+                taken_names=set(features),
+            )
+            pixi_data.setdefault("feature", {})[name] = {
+                "pypi-options": {"dependency-overrides": missing},
+            }
+            names.insert(0, name)
+
+
+def _unmanaged_installable_local_project(
     *,
     base_dir: Path,
     local_dependency: str,
-) -> Path | None:
-    """Resolve an unmanaged local dependency to an installable project directory."""
-    local_path, _extras = split_path_and_extras(local_dependency)
+) -> PathWithExtras | None:
+    """Resolve an unmanaged checkout and its requested extras."""
+    local_path, extras = split_path_and_extras(local_dependency)
     abs_local = (base_dir / local_path).resolve()
     if abs_local.suffix in (".whl", ".zip"):
         return None
     if is_pip_installable(abs_local):
-        return abs_local
+        return PathWithExtras(abs_local, extras)
     return None
 
 
@@ -313,8 +480,11 @@ class LocalDependencyGraph(NamedTuple):
     discovered: list[PathWithExtras]
     graph: dict[PathWithExtras, list[PathWithExtras]]
     optional_group_graph: dict[PathWithExtras, dict[str, list[PathWithExtras]]]
-    unmanaged_local_graph: dict[PathWithExtras, list[Path]]
-    optional_group_unmanaged_graph: dict[PathWithExtras, dict[str, list[Path]]]
+    unmanaged_local_graph: dict[PathWithExtras, list[PathWithExtras]]
+    optional_group_unmanaged_graph: dict[
+        PathWithExtras,
+        dict[str, list[PathWithExtras]],
+    ]
 
 
 def _walk_local_scope(
@@ -322,11 +492,11 @@ def _walk_local_scope(
     root_dependencies: list[LocalDependency],
     yaml: YAML,
     overrides: dict[Path, LocalDependency],
-) -> tuple[list[PathWithExtras], list[Path]]:
+) -> tuple[list[PathWithExtras], list[PathWithExtras]]:
     """Collect reachable managed and unmanaged projects for one root group."""
     queue: deque[PathWithExtras] = deque()
     nodes: dict[PathWithExtras, None] = {}
-    unmanaged_nodes: dict[Path, None] = {}
+    unmanaged_nodes: dict[PathWithExtras, None] = {}
     seen = {root}
 
     def _enqueue(node: PathWithExtras, dependencies: list[LocalDependency]) -> None:
@@ -339,7 +509,7 @@ def _walk_local_scope(
             )
             if target is not None:
                 queue.append(target.canonicalized())
-            elif unmanaged := _unmanaged_installable_local_project_dir(
+            elif unmanaged := _unmanaged_installable_local_project(
                 base_dir=node.path.parent,
                 local_dependency=dep.local,
             ):
@@ -376,8 +546,11 @@ def _discover_local_dependency_graph(
     discovered = dict.fromkeys(roots)
     graph: dict[PathWithExtras, list[PathWithExtras]] = {}
     optional_group_graph: dict[PathWithExtras, dict[str, list[PathWithExtras]]] = {}
-    unmanaged_local_graph: dict[PathWithExtras, list[Path]] = {}
-    optional_group_unmanaged_graph: dict[PathWithExtras, dict[str, list[Path]]] = {}
+    unmanaged_local_graph: dict[PathWithExtras, list[PathWithExtras]] = {}
+    optional_group_unmanaged_graph: dict[
+        PathWithExtras,
+        dict[str, list[PathWithExtras]],
+    ] = {}
 
     # Seed shared base overrides from every root before walking any of them.
     for root in roots:
@@ -391,7 +564,7 @@ def _discover_local_dependency_graph(
         data = _load(root.path, yaml)
         selected_groups = _selected_optional_groups(data, root.extras)
         required: list[PathWithExtras] = []
-        required_unmanaged: list[Path] = []
+        required_unmanaged: list[PathWithExtras] = []
         for group, dependencies in _local_dependencies_by_group(
             data,
             data.get("optional_dependencies", {}),
@@ -604,7 +777,7 @@ def _process_single_file_optional_groups(
     base_feature_platforms: list[Platform] | None,
     dep_graph: LocalDependencyGraph,
     root_node: PathWithExtras,
-    base_local_editable_set: set[Path],
+    base_local_editables: Mapping[Path, set[str]],
     output_file: str | Path | None,
     verbose: bool,
     ignore_pins: list[str] | None,
@@ -664,7 +837,7 @@ def _process_single_file_optional_groups(
             allow_hoist_without_universal_origin=True,
         )
         feature = _build_feature_dict(opt_platform_deps)
-        optional_group_projects: list[Path] = list(
+        optional_group_projects = list(
             dep_graph.optional_group_unmanaged_graph.get(root_node, {}).get(
                 group_name,
                 [],
@@ -680,12 +853,14 @@ def _process_single_file_optional_groups(
         for local_node in optional_local_nodes:
             project_dir = _project_dir_from_requirement_file(local_node.path)
             if is_pip_installable(project_dir):
-                optional_group_projects.append(project_dir)
+                optional_group_projects.append(
+                    PathWithExtras(project_dir, local_node.extras),
+                )
         _add_editable_local_dependencies(
             feature,
-            optional_group_projects,
+            _local_extras_by_path(optional_group_projects),
             output_file=output_file,
-            exclude=base_local_editable_set,
+            exclude=base_local_editables,
         )
         if feature:
             pixi_data["feature"][group_name] = feature
@@ -750,9 +925,9 @@ def _generate_single_file_pixi(
     # Collect editable packages from the root project and required local deps
     # only (NOT optional-only local deps, which belong in optional features).
     req_dir = _project_dir_from_requirement_file(req_file)
-    local_editable_projects: list[Path] = []
+    local_editable_projects: list[PathWithExtras] = []
     if is_pip_installable(req_dir):
-        local_editable_projects.append(req_dir)
+        local_editable_projects.append(PathWithExtras(req_dir, root_node.extras))
     for node in dep_graph.graph[root_node]:
         node_project_dir = _project_dir_from_requirement_file(node.path)
         should_add_editable = node.path.name in {
@@ -760,16 +935,16 @@ def _generate_single_file_pixi(
             "pyproject.toml",
         }
         if should_add_editable and is_pip_installable(node_project_dir):
-            local_editable_projects.append(node_project_dir)
+            local_editable_projects.append(
+                PathWithExtras(node_project_dir, node.extras),
+            )
     local_editable_projects.extend(dep_graph.unmanaged_local_graph[root_node])
+    base_local_editables = _local_extras_by_path(local_editable_projects)
     _add_editable_local_dependencies(
         pixi_data,
-        local_editable_projects,
+        base_local_editables,
         output_file=output_file,
     )
-    base_local_editable_set = {
-        path.resolve() for path in _with_unique_order_paths(local_editable_projects)
-    }
 
     # Handle optional dependencies as features
     opt_target_platforms = _process_single_file_optional_groups(
@@ -779,7 +954,7 @@ def _generate_single_file_pixi(
         base_feature_platforms=base_feature_platforms,
         dep_graph=dep_graph,
         root_node=root_node,
-        base_local_editable_set=base_local_editable_set,
+        base_local_editables=base_local_editables,
         output_file=output_file,
         verbose=verbose,
         ignore_pins=ignore_pins,
@@ -871,13 +1046,14 @@ def _generate_multi_file_pixi(  # noqa: PLR0912, C901, PLR0915
             "requirements.yaml",
             "pyproject.toml",
         }
-        node_editable_projects: list[Path] = []
+        node_editable_projects: list[PathWithExtras] = []
         if should_add_editable and is_pip_installable(req_dir):
-            node_editable_projects.append(req_dir)
+            node_editable_projects.append(PathWithExtras(req_dir, node.extras))
         node_editable_projects.extend(dep_graph.unmanaged_local_graph.get(node, []))
+        base_editables = _local_extras_by_path(node_editable_projects)
         _add_editable_local_dependencies(
             feature,
-            node_editable_projects,
+            base_editables,
             output_file=output_file,
         )
 
@@ -886,12 +1062,6 @@ def _generate_multi_file_pixi(  # noqa: PLR0912, C901, PLR0915
 
         if node not in root_nodes_set:
             continue
-
-        # Build set of editables already in the base feature so optional
-        # sub-features don't duplicate them (mirrors single-file behavior).
-        base_editable_set = {
-            p.resolve() for p in _with_unique_order_paths(node_editable_projects)
-        }
 
         # Handle optional dependencies as sub-features for root features.
         # Even when a root has no direct deps/editables (so no base feature),
@@ -950,9 +1120,9 @@ def _generate_multi_file_pixi(  # noqa: PLR0912, C901, PLR0915
             )
             _add_editable_local_dependencies(
                 opt_feature,
-                optional_unmanaged_local_projects,
+                _local_extras_by_path(optional_unmanaged_local_projects),
                 output_file=output_file,
-                exclude=base_editable_set,
+                exclude=base_editables,
             )
             if (
                 not opt_feature
@@ -1138,7 +1308,7 @@ def generate_pixi_toml(
     # Filter target sections to only include platforms in the project's platforms list
     _filter_targets_by_platforms(pixi_data, set(final_platforms))
 
-    # Write the pixi.toml file
+    _finalize_editable_overrides(pixi_data)
     _write_pixi_toml(pixi_data, output_file, verbose=verbose)
 
 
