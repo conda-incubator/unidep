@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, NamedTuple
 from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping, Sequence
+    from collections.abc import Container, Iterable, Mapping, Sequence
     from pathlib import Path
 
 
@@ -52,10 +52,14 @@ class PipIndexArguments(NamedTuple):
     display: list[str]
 
 
+def _placeholder_name(match: re.Match[str]) -> str:
+    return match["braced"] or match["plain"]
+
+
 def pip_index_env_var_names(pip_indices: Iterable[str]) -> tuple[str, ...]:
     """Return the unique variable names referenced by pip index URLs."""
     names = {
-        match["braced"] or match["plain"]
+        _placeholder_name(match)
         for index in pip_indices
         for match in _ENV_VAR_PATTERN.finditer(index)
     }
@@ -67,11 +71,14 @@ def _validate_pip_indices_env_vars(
     *,
     dry_run: bool = False,
     env: Mapping[str, str] | None = None,
+    provided_names: Container[str] = (),
 ) -> bool:
-    """Validate that all env vars referenced by pip index URLs are set."""
+    """Validate ambient or explicitly supplied names, allowing deferred values."""
     env = os.environ if env is None else env
     missing_names = [
-        name for name in pip_index_env_var_names(pip_indices) if name not in env
+        name
+        for name in pip_index_env_var_names(pip_indices)
+        if name not in env and name not in provided_names
     ]
     if not missing_names:
         return True
@@ -102,25 +109,45 @@ def _format_pip_index_arguments(pip_indices: Sequence[str]) -> list[str]:
     return args
 
 
+def _expand_ambient_index(url: str, overrides: Mapping[str, str]) -> str:
+    """Use native expansion only on original text, never on an override value."""
+    if not overrides:
+        return os.path.expandvars(url)
+    parts = []
+    start = 0
+    for match in _ENV_VAR_PATTERN.finditer(url):
+        if (name := _placeholder_name(match)) in overrides:
+            parts.append(os.path.expandvars(url[start : match.start()]))
+            parts.append(overrides[name])
+            start = match.end()
+    parts.append(os.path.expandvars(url[start:]))
+    return "".join(parts)
+
+
 def build_pip_index_arguments(
     pip_indices: Sequence[str],
     *,
     dry_run: bool = False,
     env: Mapping[str, str] | None = None,
+    env_overrides: Mapping[str, str] | None = None,
 ) -> list[str]:
-    """Build pip/uv index arguments from the configured URLs."""
-    if not _validate_pip_indices_env_vars(pip_indices, dry_run=dry_run, env=env):
+    """Build installer arguments, overlaying literal values on the selected env."""
+    overrides = env_overrides or {}
+    if not _validate_pip_indices_env_vars(
+        pip_indices,
+        dry_run=dry_run,
+        env=env,
+        provided_names=overrides,
+    ):
         return _format_pip_index_arguments(pip_indices)
     if env is None:
         return _format_pip_index_arguments(
-            [os.path.expandvars(url) for url in pip_indices],
+            [_expand_ambient_index(url, overrides) for url in pip_indices],
         )
+    lookup = {**env, **overrides} if overrides else env
     return _format_pip_index_arguments(
         [
-            _ENV_VAR_PATTERN.sub(
-                lambda match: env[match["braced"] or match["plain"]],
-                index,
-            )
+            _ENV_VAR_PATTERN.sub(lambda match: lookup[_placeholder_name(match)], index)
             for index in pip_indices
         ],
     )
@@ -131,14 +158,20 @@ def prepare_pip_index_arguments(
     *,
     dry_run: bool = False,
     env: Mapping[str, str] | None = None,
+    env_overrides: Mapping[str, str] | None = None,
 ) -> PipIndexArguments:
     """Keep expanded credentials out of the display argv, even in URL paths."""
     display_args = _format_pip_index_arguments(pip_indices)
     if dry_run:
-        _validate_pip_indices_env_vars(pip_indices, dry_run=True, env=env)
+        _validate_pip_indices_env_vars(
+            pip_indices,
+            dry_run=True,
+            env=env,
+            provided_names=env_overrides or (),
+        )
         return PipIndexArguments([], display_args)
     return PipIndexArguments(
-        build_pip_index_arguments(pip_indices, env=env),
+        build_pip_index_arguments(pip_indices, env=env, env_overrides=env_overrides),
         display_args,
     )
 

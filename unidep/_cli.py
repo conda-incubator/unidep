@@ -1362,17 +1362,19 @@ def _install_command(  # noqa: PLR0912, PLR0915
     install_pip_dependencies = bool(env_spec.pip) and not skip_pip
     needs_python = install_pip_dependencies or bool(local_paths.all_paths)
     active_indices = env_spec.pip_indices if needs_python else ()
-    index_names = (
-        pip_index_env_var_names(active_indices)
+    helper_names = (
+        tuple(
+            name for name in pip_index_env_var_names(active_indices) if name in env_vars
+        )
         if env_vars and not dry_run and not no_env_commands
         else ()
     )
     # Validate ambient inputs early, but defer commands until the pip target is ready.
-    index_args = (
-        prepare_pip_index_arguments(active_indices, dry_run=dry_run)
-        if env_vars.keys().isdisjoint(index_names)
-        else None
-    )
+    if helper_names:
+        _validate_pip_indices_env_vars(active_indices, provided_names=helper_names)
+        index_args = None
+    else:
+        index_args = prepare_pip_index_arguments(active_indices, dry_run=dry_run)
     if conda_lock_file:
         if conda_executable is None:
             print(
@@ -1444,7 +1446,7 @@ def _install_command(  # noqa: PLR0912, PLR0915
     if index_args is None:
         index_args = prepare_pip_index_arguments(
             active_indices,
-            env=resolve_env_vars(index_names, env_vars, env=os.environ),
+            env_overrides=resolve_env_vars(helper_names, env_vars, env=os.environ),
         )
 
     if install_pip_dependencies:

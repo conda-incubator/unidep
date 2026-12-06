@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ntpath
 import os
+import subprocess
 import sys
 import textwrap
 from pathlib import Path  # noqa: TC003
@@ -12,7 +13,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import yaml
 
-from unidep._cli import main
+from unidep._cli import _install_command, main
 from unidep._conda_env import create_conda_env_specification
 from unidep._pip_indices import (
     MissingPipIndexEnvironmentVariablesError,
@@ -50,6 +51,79 @@ def test_ambient_index_env_uses_platform_expansion(
     args = prepare_pip_index_arguments([template])
     assert args.installer == ["--index-url", "https://example.test/ambient/simple/"]
     assert args.display == ["--index-url", template]
+
+
+def test_missing_ambient_index_var_stops_conda_and_helper(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    req = tmp_path / "requirements.yaml"
+    req.write_text(
+        textwrap.dedent("""\
+        pip_indices:
+          - https://example.test/$HELPER_TOKEN/simple/
+          - https://other.test/$MISSING_AMBIENT/simple/
+        env_vars: {HELPER_TOKEN: {command: [refresh-index], refresh: always}}
+        dependencies: [numpy, {pip: private-package}]
+        """),
+    )
+    monkeypatch.delenv("MISSING_AMBIENT", raising=False)
+    result = subprocess.CompletedProcess(("refresh-index",), 0, b"synthetic\n")
+    with (
+        patch("unidep._cli._maybe_exe", return_value="micromamba"),
+        patch("subprocess.run", return_value=result) as run,
+        pytest.raises(
+            MissingPipIndexEnvironmentVariablesError,
+            match="MISSING_AMBIENT",
+        ),
+    ):
+        _install_command(
+            req,
+            conda_executable="micromamba",
+            conda_env_name=None,
+            conda_env_prefix=None,
+            conda_lock_file=None,
+            dry_run=False,
+            editable=False,
+            skip_local=True,
+        )
+    run.assert_not_called()
+
+
+def test_mixed_index_credentials_preserve_native_ambient_expansion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    req = tmp_path / "requirements.yaml"
+    req.write_text(
+        textwrap.dedent("""\
+        pip_indices:
+          - https://example.test/%AMBIENT%/$HELPER_TOKEN/${OTHER}/simple/
+          - https://other.test/%AMBIENT%/simple/
+        env_vars: {HELPER_TOKEN: {command: [refresh-index], refresh: always}}
+        dependencies: [{pip: private-package}]
+        """),
+    )
+    monkeypatch.setenv("AMBIENT", "native-value")
+    monkeypatch.setenv("OTHER", "other-value")
+    monkeypatch.setattr(os.path, "expandvars", ntpath.expandvars)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["unidep", "install", str(req), "--skip-conda", "--skip-local", "--no-uv"],
+    )
+    value = r"literal%AMBIENT%$OTHER\1"
+    result = subprocess.CompletedProcess(("refresh-index",), 0, value.encode())
+    with patch("subprocess.run", return_value=result) as run:
+        main()
+    helper, installer = [call.args[0] for call in run.call_args_list]
+    assert helper == ("refresh-index",)
+    assert installer[installer.index("--index-url") : -1] == [
+        "--index-url",
+        f"https://example.test/native-value/{value}/other-value/simple/",
+        "--extra-index-url",
+        "https://other.test/native-value/simple/",
+    ]
 
 
 class TestBuildPipIndexArguments:

@@ -163,4 +163,4 @@ def test_command_failures_are_redacted(
             resolve_env_vars(["TOKEN"], {"TOKEN": EnvVarCommand(command)}, env={})
     assert "sentinel" not in repr(error.value)
     assert error.value.__cause__ is None
-    assert error.value.__suppress_context__
+    assert error.value.__context__ is None

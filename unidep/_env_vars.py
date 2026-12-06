@@ -67,7 +67,6 @@ def parse_env_vars(raw: object, *, source: Path) -> dict[str, EnvVarCommand]:
 
 
 def _run_env_var_command(name: str, spec: EnvVarCommand) -> str:
-    label = f"Command for environment variable {name}"
     try:
         result = subprocess.run(
             spec.command,
@@ -79,26 +78,26 @@ def _run_env_var_command(name: str, spec: EnvVarCommand) -> str:
             check=False,
         )
     except FileNotFoundError:
-        msg = f"{label} was not found."
-        raise EnvVarCommandError(msg) from None
+        reason = "was not found"
     except OSError:
-        msg = f"{label} could not start."
-        raise EnvVarCommandError(msg) from None
+        reason = "could not start"
     except subprocess.TimeoutExpired:
-        msg = f"{label} timed out."
-        raise EnvVarCommandError(msg) from None
-    if result.returncode:
-        msg = f"{label} exited with status {result.returncode}."
-        raise EnvVarCommandError(msg) from None
-    try:
-        value = result.stdout.decode("utf-8", errors="strict").rstrip("\r\n")
-    except UnicodeDecodeError:
-        msg = f"{label} returned invalid UTF-8."
-        raise EnvVarCommandError(msg) from None
-    if not value.strip() or any(char in value for char in "\r\n\0"):
-        msg = f"{label} returned invalid or empty output."
-        raise EnvVarCommandError(msg) from None
-    return value
+        reason = "timed out"
+    else:
+        if result.returncode:
+            reason = f"exited with status {result.returncode}"
+        else:
+            try:
+                value = result.stdout.decode("utf-8", errors="strict").rstrip("\r\n")
+            except UnicodeDecodeError:
+                reason = "returned invalid UTF-8"
+            else:
+                if value.strip() and not any(char in value for char in "\r\n\0"):
+                    return value
+                reason = "returned invalid or empty output"
+    # Raise after leaving the handlers so raw argv and output are not in __context__.
+    msg = f"Command for environment variable {name} {reason}."
+    raise EnvVarCommandError(msg)
 
 
 def resolve_env_vars(
