@@ -223,19 +223,17 @@ def _is_redundant(pinning: str, other_pinnings: list[str]) -> bool:
         if other == pinning:
             continue
 
-        if op == "<" and (
-            (other_op == "<" and version >= other_version)
-            or (other_op == "<=" and version > other_version)
+        if op[0] != other_op[0]:
+            continue
+        if op.startswith("<") and version > other_version:
+            return True
+        if op.startswith(">") and version < other_version:
+            return True
+        if (
+            op[0] in "<>"
+            and version == other_version
+            and (len(op) > len(other_op) or (op == other_op and other < pinning))
         ):
-            return True
-        if op == "<=" and other_op in ["<", "<="] and version >= other_version:
-            return True
-        if op == ">" and (
-            (other_op == ">" and version <= other_version)
-            or (other_op == ">=" and version < other_version)
-        ):
-            return True
-        if op == ">=" and other_op in [">", ">="] and version <= other_version:
             return True
 
     return False
@@ -286,9 +284,9 @@ def combine_version_pinnings(pinnings: list[str], *, name: str | None = None) ->
 
             raise VersionConflictError(msg)
 
-    valid_pinnings = [p.replace(" ", "") for p in pinnings]
+    valid_pinnings = _deduplicate([p.replace(" ", "") for p in pinnings])
     exact_pinnings = [p for p in valid_pinnings if p.startswith("=")]
-    if len(exact_pinnings) > 1:
+    if len({_parse_pinning(pin)[1] for pin in exact_pinnings}) > 1:
         pinnings_str = ", ".join(exact_pinnings)
         msg = f"Multiple exact version pinnings found: {pinnings_str} for `{name}`"
         raise VersionConflictError(msg)
@@ -299,13 +297,14 @@ def combine_version_pinnings(pinnings: list[str], *, name: str | None = None) ->
         exact_pin = exact_pinnings[0]
         exact_version = version.parse(exact_pin[1:])
         for other_pin in valid_pinnings:
-            if other_pin != exact_pin:
+            if not other_pin.startswith("="):
                 op, ver = _parse_pinning(other_pin)
                 if not (
                     (op == "<" and exact_version < ver)
                     or (op == "<=" and exact_version <= ver)
                     or (op == ">" and exact_version > ver)
                     or (op == ">=" and exact_version >= ver)
+                    or (op == "!=" and exact_version != ver)
                 ):
                     msg = f"{err_msg}: {exact_pin} and {other_pin}"
                     raise VersionConflictError(msg)
@@ -320,18 +319,12 @@ def combine_version_pinnings(pinnings: list[str], *, name: str | None = None) ->
             op1, ver1 = _parse_pinning(pin)
             op2, ver2 = _parse_pinning(other_pin)
             msg = f"{err_msg}: {pin} and {other_pin}"
-            # Check for direct contradictions like >2 and <1
-            if (op1 == ">" and op2 == "<" and ver1 >= ver2) or (
-                op1 == "<" and op2 == ">" and ver1 <= ver2
-            ):
-                raise VersionConflictError(msg)
-
-            # Check for contradictions involving inclusive bounds like >=2 and <1
+            if op1.startswith("<") and op2.startswith(">"):
+                op1, ver1, op2, ver2 = op2, ver2, op1, ver1
             if (
-                (op1 == ">=" and op2 == "<" and ver1 >= ver2)
-                or (op1 == ">" and op2 == "<=" and ver1 >= ver2)
-                or (op1 == "<=" and op2 == ">" and ver1 <= ver2)
-                or (op1 == ">" and op2 == "<=" and ver1 >= ver2)
+                op1.startswith(">")
+                and op2.startswith("<")
+                and (ver1 > ver2 or (ver1 == ver2 and (op1 == ">" or op2 == "<")))
             ):
                 raise VersionConflictError(msg)
 

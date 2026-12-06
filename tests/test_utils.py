@@ -469,3 +469,10 @@ def test_split_path_and_extras() -> None:
     assert path == Path("any/path]something]")
     assert extras == []
     assert PathWithExtras(path, extras).path_with_extras == Path(s)
+
+
+def test_path_with_extras_hash_uses_unique_extras() -> None:
+    first = PathWithExtras(Path("requirements.yaml"), ["dev", "docs"])
+    second = PathWithExtras(first.path, ["docs", "dev", "dev"])
+    assert first == second
+    assert {first, second} == {first}

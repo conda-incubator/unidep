@@ -441,3 +441,41 @@ def test_nested_local_dependencies_with_extras(
     }
     assert requirements_full.optional_dependencies.keys() == {"dev"}
     assert requirements_full.optional_dependencies["dev"].keys() == {"dev-package"}
+
+
+@pytest.mark.parametrize("toml_or_yaml", ["toml", "yaml"])
+def test_repeated_child_keeps_each_selected_extra_and_selector(
+    tmp_path: Path,
+    toml_or_yaml: Literal["toml", "yaml"],
+) -> None:
+    for name in ("child", "helper"):
+        (tmp_path / name).mkdir()
+    root = tmp_path / "requirements.yaml"
+    root.write_text(
+        "local_dependencies: [./child, './child[dev]', './child[docs]', './child[*]']\n",
+    )
+    child = tmp_path / "child" / "requirements.yaml"
+    child.write_text(
+        textwrap.dedent("""\
+        dependencies: [child-base]
+        optional_dependencies:
+          dev:
+            - pyobjc # [osx]
+            - ../helper
+          docs:
+            - pip: sphinx # [linux]
+        """),
+    )
+    helper = tmp_path / "helper" / "requirements.yaml"
+    helper.write_text("dependencies: [helper-base]\n")
+    root = maybe_as_toml(toml_or_yaml, root)
+    maybe_as_toml(toml_or_yaml, child)
+
+    parsed = parse_requirements(root)
+    assert set(parsed.requirements) == {"child-base", "helper-base", "pyobjc", "sphinx"}
+    assert len(parsed.dependency_entries) == 4
+    assert {spec.selector for spec in parsed.requirements["pyobjc"]} == {"osx"}
+    assert parsed.requirements["sphinx"][0].selector == "linux"
+    assert parse_local_dependencies(root, check_pip_installable=False) == {
+        tmp_path: [tmp_path / "child", tmp_path / "helper"],
+    }

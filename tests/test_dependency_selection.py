@@ -7,6 +7,7 @@ from pathlib import Path, PureWindowsPath
 from typing import TYPE_CHECKING, cast
 
 import pytest
+from packaging.requirements import Requirement
 
 from unidep._conflicts import VersionConflictError
 from unidep._dependencies_parsing import DependencyOrigin, parse_requirements
@@ -18,6 +19,7 @@ from unidep._dependency_selection import (
     select_conda_like_requirements,
     select_pip_requirements,
 )
+from unidep._setuptools_integration import filter_python_dependencies
 
 if TYPE_CHECKING:
     from unidep.platform_definitions import Platform
@@ -317,3 +319,123 @@ def test_collapse_selected_universals_collapses_user_declared_universal_dependen
     assert _selected_summary(collapsed) == {
         None: [("conda", "numpy", ">=1")],
     }
+
+
+def test_select_reconciles_partial_families_using_canonical_pip_names(
+    tmp_path: Path,
+) -> None:
+    requirements = parse_requirements(
+        _write_requirements(
+            tmp_path,
+            """\
+        platforms: [linux-64]
+        dependencies:
+          - conda: python-foo
+            pip: Foo_Bar
+          - pip: foo-bar >=2
+        """,
+        ),
+    )
+    assert _selected_summary(
+        select_conda_like_requirements(
+            requirements.dependency_entries,
+            requirements.platforms,
+        ),
+    ) == {"linux-64": [("pip", "Foo_Bar", ">=2")]}
+
+
+def test_pip_selection_ignores_conflicting_conda_constraints(tmp_path: Path) -> None:
+    requirements = parse_requirements(
+        _write_requirements(
+            tmp_path,
+            """\
+        platforms: [linux-64]
+        dependencies:
+          - conda: python-foo <2
+            pip: foo
+          - conda: python-foo >=2
+        """,
+        ),
+    )
+    assert _selected_summary(
+        select_pip_requirements(
+            requirements.dependency_entries,
+            requirements.platforms,
+        ),
+    ) == {"linux-64": [("pip", "foo", None)]}
+
+
+@pytest.mark.parametrize(
+    ("left", "right", "version"),
+    [("==1", "==1.0", "1"), ("==1.*", "==1.2.*", "1.2.3"), ("==1", "=1.0", "1")],
+)
+def test_select_pip_accepts_compatible_exact_pins(
+    tmp_path: Path,
+    left: str,
+    right: str,
+    version: str,
+) -> None:
+    requirements = parse_requirements(
+        _write_requirements(
+            tmp_path,
+            f"""\
+        platforms: [linux-64]
+        dependencies:
+          - pip: foo {left}
+          - pip: foo {right}
+        """,
+        ),
+    )
+    dependencies = filter_python_dependencies(
+        requirements.dependency_entries,
+        requirements.platforms,
+    )
+    assert len(dependencies) == 1
+    assert Requirement(dependencies[0]).specifier.contains(version)
+
+
+def test_selection_follows_transitive_alternatives_across_platforms(
+    tmp_path: Path,
+) -> None:
+    requirements = parse_requirements(
+        _write_requirements(
+            tmp_path,
+            """        platforms: [linux-64]
+        dependencies:
+          - conda: python-foo:linux
+            pip: foo:osx
+          - conda: python-foo:osx
+            pip: foo-extra:osx
+          - pip: foo-extra >=2:linux
+        """,
+        ),
+    )
+    assert _selected_summary(
+        select_conda_like_requirements(
+            requirements.dependency_entries,
+            requirements.platforms,
+        ),
+    ) == {"linux-64": [("pip", "foo-extra", ">=2")]}
+
+
+def test_pip_aliases_of_distinct_conda_packages_keep_both_constraints(
+    tmp_path: Path,
+) -> None:
+    requirements = parse_requirements(
+        _write_requirements(
+            tmp_path,
+            """        platforms: [linux-64]
+        dependencies:
+          - conda: python-foo
+            pip: foo[dev]
+          - conda: foo-conda
+            pip: foo >=2
+        """,
+        ),
+    )
+    assert _selected_summary(
+        select_conda_like_requirements(
+            requirements.dependency_entries,
+            requirements.platforms,
+        ),
+    ) == {"linux-64": [("pip", "foo[dev]", ">=2")]}

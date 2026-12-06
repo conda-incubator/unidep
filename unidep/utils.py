@@ -187,6 +187,27 @@ def build_pep508_environment_marker(
     return " or ".join(environment_markers)
 
 
+def split_pip_marker(requirement: str) -> tuple[str, str]:
+    """Split a PEP 508 marker from a requirement or its pin text."""
+    head, _, marker = requirement.partition(";")
+    if "@" in head:
+        # Direct URLs can contain semicolons; PEP 508 requires whitespace before
+        # a marker separator after a URL.
+        head, _, marker = requirement.partition(" ;")
+    return head.rstrip(), marker.strip()
+
+
+def format_pip_requirement(requirement: str, platform_marker: str = "") -> str:
+    """Render a pip requirement, intersecting its marker with the platform scope."""
+    head, marker = split_pip_marker(requirement)
+    if marker and platform_marker:
+        marker = f"({marker}) and ({platform_marker})"
+    if marker := marker or platform_marker:
+        separator = " ; " if " @ " in head else "; "
+        return f"{head}{separator}{marker}"
+    return head
+
+
 class ParsedPackageStr(NamedTuple):
     """A package name and version pinning."""
 
@@ -430,7 +451,7 @@ class PathWithExtras(NamedTuple):
 
     def __hash__(self) -> int:
         """Hash the path and extras."""
-        return hash((self.path, tuple(sorted(self.extras))))
+        return hash((self.path, tuple(sorted(set(self.extras)))))
 
     def __eq__(self, other: object) -> bool:
         """Check if two `PathWithExtras` are equal."""

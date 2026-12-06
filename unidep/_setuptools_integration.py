@@ -14,7 +14,10 @@ from ruamel.yaml import YAML
 
 from unidep._dependencies_parsing import (
     DependencyEntry,
+    _add_dependencies,
     _load,
+    _optional_local_dependencies,
+    _parse_overwrite_pins,
     get_local_dependencies,
     parse_requirements,
 )
@@ -23,14 +26,12 @@ from unidep._dependency_selection import (
     select_pip_requirements,
 )
 from unidep.utils import (
-    UnsupportedPlatformError,
     build_pep508_environment_marker,
-    identify_current_platform,
+    format_pip_requirement,
     is_pip_installable,
     package_name_from_path,
     parse_folder_or_filename,
     split_path_and_extras,
-    warn,
 )
 
 if TYPE_CHECKING:
@@ -39,6 +40,7 @@ if TYPE_CHECKING:
     from setuptools import Distribution
 
     from unidep.platform_definitions import Platform, Spec
+    from unidep.utils import LocalDependency
 
 
 def filter_python_dependencies(
@@ -75,12 +77,12 @@ def filter_python_dependencies(
 
     for spec, _platforms in by_spec.items():
         dep_str = spec.name_with_pin(is_pip=True)
+        marker = ""
         if _platforms != [None] and all(
             platform is not None for platform in _platforms
         ):
-            selector = build_pep508_environment_marker(_platforms)  # type: ignore[arg-type]
-            dep_str = f"{dep_str}; {selector}"
-        pip_deps.append(dep_str)
+            marker = build_pep508_environment_marker(_platforms)  # type: ignore[arg-type]
+        pip_deps.append(format_pip_requirement(dep_str, marker))
     return sorted(pip_deps)
 
 
@@ -101,7 +103,37 @@ def _path_to_file_uri(path: PurePath) -> str:
     return f"file:///{uri_path.replace(' ', '%20')}"
 
 
-def get_python_dependencies(  # noqa: PLR0912
+def _build_local_requirements(
+    local_dependencies: list[LocalDependency],
+    base_dir: Path,
+    *,
+    include_local_dependencies: bool,
+    explicit_pypi_already_parsed: bool = False,
+) -> tuple[list[str], list[dict[str, str]]]:
+    direct: list[str] = []
+    fallbacks: list[dict[str, str]] = []
+    for dep in local_dependencies:
+        if dep.use == "skip" or (dep.use == "pypi" and explicit_pypi_already_parsed):
+            continue
+        if include_local_dependencies and dep.use == "local":
+            local_path, extras = split_path_and_extras(dep.local)
+            target = (base_dir / local_path).resolve()
+            if target.exists():
+                if target.suffix in (".whl", ".zip"):
+                    direct.append(f"{target.name} @ {_path_to_file_uri(target)}")
+                    continue
+                if is_pip_installable(target):
+                    name = package_name_from_path(target)
+                    if extras:
+                        name = f"{name}[{','.join(extras)}]"
+                    direct.append(f"{name} @ {_path_to_file_uri(target)}")
+                    continue
+        if dep.pypi:
+            fallbacks.append({"pip": dep.pypi})
+    return direct, fallbacks
+
+
+def get_python_dependencies(
     filename: str
     | Path
     | Literal["requirements.yaml", "pyproject.toml"] = "requirements.yaml",  # noqa: PYI051
@@ -130,96 +162,74 @@ def get_python_dependencies(  # noqa: PLR0912
         verbose=verbose,
         extras="*",
         include_local_dependencies=include_local_dependencies,
+        include_root_optional_paths=False,
     )
     if not platforms:
         platforms = list(requirements.platforms)
-    dependencies = filter_python_dependencies(
+    data = _load(p.path, YAML(typ="rt"))
+    overwrite = _parse_overwrite_pins(overwrite_pins or [])
+
+    def _export(
+        entries: list[DependencyEntry],
+        local_dependencies: list[LocalDependency],
+        *,
+        group: str | None = None,
+    ) -> list[str]:
+        direct, fallbacks = _build_local_requirements(
+            local_dependencies,
+            p.path.parent,
+            include_local_dependencies=include_local_dependencies,
+            explicit_pypi_already_parsed=group is None,
+        )
+        entries = list(entries)
+        _add_dependencies(
+            fallbacks,
+            {},
+            entries,
+            len(entries) - 1,
+            ignore_pins or [],
+            overwrite,
+            skip_dependencies or [],
+            source_file=p.path,
+            optional_group=group,
+        )
+        # Preserve the spelling of existing compact PyPI fallbacks if unchanged.
+        raw_fallbacks = {dep["pip"] for dep in fallbacks}
+        return [
+            compact if (compact := dep.replace(" ", "", 1)) in raw_fallbacks else dep
+            for dep in filter_python_dependencies(entries, platforms)
+        ] + direct
+
+    dependencies = _export(
         requirements.dependency_entries,
-        platforms,
+        get_local_dependencies(data),
     )
-    # TODO[Bas]: This currently doesn't correctly handle  # noqa: TD004, TD003, FIX002
-    # conflicts between sections in the extras and the main dependencies.
-    extras = {
-        section: filter_python_dependencies(entries, platforms)
-        for section, entries in requirements.optional_dependency_entries.items()
-    }
-    # Always process local dependencies to handle PyPI alternatives
-    yaml = YAML(typ="rt")
-    data = _load(p.path, yaml)
-
-    # Process each local dependency
-    for local_dep_obj in get_local_dependencies(data):
-        if local_dep_obj.use == "skip":
-            continue
-        if local_dep_obj.use == "pypi":
-            # Already added to pip dependencies when parsing requirements.
-            continue
-        local_path, extras_list = split_path_and_extras(local_dep_obj.local)
-        abs_local = (p.path.parent / local_path).resolve()
-
-        # If include_local_dependencies is False (UNIDEP_SKIP_LOCAL_DEPS=1),
-        # always use PyPI alternative if available, skip otherwise
-        if not include_local_dependencies:
-            if local_dep_obj.pypi:
-                dependencies.append(local_dep_obj.pypi)
-            continue
-
-        # Original behavior when include_local_dependencies is True
-        # Handle wheel and zip files
-        if abs_local.suffix in (".whl", ".zip"):
-            if abs_local.exists():
-                # Local wheel exists - use it
-                uri = _path_to_file_uri(abs_local)
-                dependencies.append(f"{abs_local.name} @ {uri}")
-            elif local_dep_obj.pypi:
-                # Wheel doesn't exist - use PyPI alternative
-                dependencies.append(local_dep_obj.pypi)
-            continue
-
-        # Check if local path exists
-        if abs_local.exists() and is_pip_installable(abs_local):
-            # Local development - use file:// URL
-            name = package_name_from_path(abs_local)
-            uri = _path_to_file_uri(abs_local)
-            dep_str = f"{name} @ {uri}"
-            if extras_list:
-                dep_str = f"{name}[{','.join(extras_list)}] @ {uri}"
-            dependencies.append(dep_str)
-        elif local_dep_obj.pypi:
-            # Built wheel - local path doesn't exist, use PyPI alternative
-            dependencies.append(local_dep_obj.pypi)
-        # else: path doesn't exist and no PyPI alternative - skip
+    extras = {}
+    for section, deps in data.get("optional_dependencies", {}).items():
+        local_dependencies = _optional_local_dependencies(deps)
+        entries = requirements.optional_dependency_entries.get(section, [])
+        # Keep optional paths in their own extra, even if local installs are disabled.
+        if entries or local_dependencies:
+            extras[section] = _export(entries, local_dependencies, group=section)
 
     return Dependencies(dependencies=dependencies, extras=extras)
 
 
-def _deps(requirements_file: Path) -> Dependencies:  # pragma: no cover
-    try:
-        platforms = [identify_current_platform()]
-    except UnsupportedPlatformError:
-        warn(
-            "Could not identify the current platform."
-            " This may result in selecting all platforms."
-            " Please report this issue at"
-            " https://github.com/conda-incubator/unidep/issues",
-        )
-        # We don't know the current platform, so we can't filter out.
-        # This will result in selecting all platforms. But this is better
-        # than failing.
-        platforms = None
+def _env_flag(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in {"1", "true", "yes", "on"}
 
-    skip_local_dependencies = bool(os.getenv("UNIDEP_SKIP_LOCAL_DEPS"))
-    verbose = bool(os.getenv("UNIDEP_VERBOSE"))
+
+def _deps(requirements_file: Path) -> Dependencies:
     return get_python_dependencies(
         requirements_file,
-        platforms=platforms,
+        platforms=None,
         raises_if_missing=False,
-        verbose=verbose,
-        include_local_dependencies=not skip_local_dependencies,
+        verbose=_env_flag("UNIDEP_VERBOSE"),
+        include_local_dependencies=not _env_flag("UNIDEP_SKIP_LOCAL_DEPS"),
     )
 
 
-def _setuptools_finalizer(dist: Distribution) -> None:  # pragma: no cover
+def _setuptools_finalizer(dist: Distribution) -> None:
     """Entry point called by setuptools to get the dependencies for a project."""
     # PEP 517 says that "All hooks are run with working directory set to the
     # root of the source tree".

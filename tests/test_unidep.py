@@ -2871,3 +2871,26 @@ def test_optional_dependencies_with_version_specifier(
     )
     assert resolved.keys() == {"adaptive"}
     assert resolved["adaptive"][None]["conda"].pin == "=0.13.2"
+
+
+def test_sel_rejects_conda_dependency_covering_only_one_active_linux_arch(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "requirements.yaml"
+    path.write_text(
+        "platforms: [linux-64, linux-aarch64]\ndependencies: [foo:linux64]\n",
+    )
+    parsed = parse_requirements(path)
+    with pytest.raises(
+        ValueError,
+        match=r"foo.*some 'linux' platforms.*selector='comment'",
+    ):
+        create_conda_env_specification(parsed.dependency_entries, [], parsed.platforms)
+    env_spec = create_conda_env_specification(
+        parsed.dependency_entries,
+        [],
+        parsed.platforms,
+        selector="comment",
+    )
+    assert env_spec.conda == ["foo"]
+    assert "[linux64]" in env_spec.conda.ca.items[0][0].value  # type: ignore[attr-defined]

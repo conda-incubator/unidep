@@ -1,12 +1,19 @@
 """Tests for setuptools integration."""
 
+from __future__ import annotations
+
 import textwrap
 from pathlib import Path
 from unittest.mock import patch
 
 import pytest
+from setuptools import Distribution
 
-from unidep._setuptools_integration import filter_python_dependencies
+from unidep._setuptools_integration import (
+    _deps,
+    _setuptools_finalizer,
+    filter_python_dependencies,
+)
 from unidep.utils import (
     package_name_from_path,
     package_name_from_pyproject_toml,
@@ -143,3 +150,104 @@ def test_filter_python_dependencies_rejects_resolved_dict_input() -> None:
         match="now requires dependency entries",
     ):
         filter_python_dependencies({})  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize("skip", ["0", "1"])
+def test_deps_exports_portable_markers_and_keeps_local_paths_in_extras(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    skip: str,
+) -> None:
+    root = tmp_path / "requirements.yaml"
+    child = tmp_path / "child"
+    child.mkdir()
+    (child / "setup.py").write_text(
+        "from setuptools import setup\nsetup(name='child')\n",
+    )
+    (child / "requirements.yaml").write_text("dependencies: [child-base]\n")
+    root.write_text(
+        textwrap.dedent("""\
+        platforms: [linux-64, osx-arm64]
+        dependencies:
+          - base
+          - pip: pyobjc # [osx]
+        optional_dependencies:
+          local: [./child]
+          fallback: [{local: ./child, pypi: child>=2}]
+        """),
+    )
+    monkeypatch.setenv("UNIDEP_SKIP_LOCAL_DEPS", skip)
+    monkeypatch.setenv("UNIDEP_VERBOSE", " On " if skip == "1" else "false")
+
+    deps = _deps(root)
+    assert deps.dependencies == [
+        "base",
+        "pyobjc; sys_platform == 'darwin' and platform_machine == 'arm64'",
+    ]
+    if skip == "0":
+        assert deps.extras == {
+            "local": [f"child @ {child.as_uri()}"],
+            "fallback": [f"child @ {child.as_uri()}"],
+        }
+        assert not capsys.readouterr().out
+    else:
+        assert deps.extras == {"local": [], "fallback": ["child>=2"]}
+        assert "Parsing" in capsys.readouterr().out
+
+
+def test_setuptools_finalizer_populates_distribution(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    dist = Distribution()
+    _setuptools_finalizer(dist)
+    assert not dist.install_requires  # type: ignore[attr-defined]
+    (tmp_path / "requirements.yaml").write_text(
+        "dependencies: [numpy]\noptional_dependencies: {dev: [pytest]}\n",
+    )
+    _setuptools_finalizer(dist)
+    assert dist.install_requires == ["numpy"]  # type: ignore[attr-defined]
+    assert dist.extras_require == {"dev": ["pytest"]}  # type: ignore[attr-defined]
+    with pytest.raises(RuntimeError, match="also using setuptools' `install_requires`"):
+        _setuptools_finalizer(dist)
+
+
+def test_hatch_metadata_hook_uses_project_root(tmp_path: Path) -> None:
+    pytest.importorskip("hatchling")
+    from unidep._hatch_integration import (
+        UnidepRequirementsMetadataHook,
+        hatch_register_metadata_hook,
+    )
+
+    assert hatch_register_metadata_hook() is UnidepRequirementsMetadataHook
+    hook = UnidepRequirementsMetadataHook(str(tmp_path), {})
+    missing = {"dynamic": ["dependencies"]}
+    hook.update(missing)
+    assert "dependencies" not in missing
+
+    (tmp_path / "requirements.yaml").write_text(
+        "dependencies: [numpy]\noptional_dependencies: {dev: [pytest]}\n",
+    )
+    metadata: dict[str, list[str] | dict[str, list[str]]] = {
+        "dynamic": ["dependencies", "optional-dependencies"],
+    }
+    hook.update(metadata)
+    assert metadata["dependencies"] == ["numpy"]
+    assert metadata["optional-dependencies"] == {"dev": ["pytest"]}
+
+    with pytest.raises(RuntimeError, match=r"you cannot use both"):
+        hook.update(metadata)
+
+    optional_static = {
+        "dynamic": ["dependencies"],
+        "optional-dependencies": {"dev": ["black"]},
+    }
+    hook.update(optional_static)
+    assert optional_static["dependencies"] == ["numpy"]
+    assert optional_static["optional-dependencies"] == {"dev": ["black"]}
+
+    static = {"dependencies": ["black"]}
+    hook.update(static)
+    assert static["dependencies"] == ["black"]
