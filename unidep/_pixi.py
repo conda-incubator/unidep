@@ -10,6 +10,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 
+from packaging.utils import canonicalize_name
 from ruamel.yaml import YAML
 
 from unidep._dependencies_parsing import (
@@ -263,12 +264,12 @@ def _add_editable_local_dependencies(
     output_file: str | Path | None,
     exclude: set[Path] | None = None,
 ) -> None:
-    """Add local projects to a pixi section as editable pip dependencies.
+    """Add local projects as editable pip dependencies and matching overrides.
 
     Parameters
     ----------
     section
-        The pixi data dict to add ``pypi-dependencies`` entries to.
+        The pixi data dict to add dependencies and overrides to.
     local_projects
         Directories of installable Python projects.
     output_file
@@ -278,17 +279,57 @@ def _add_editable_local_dependencies(
         already appear in a parent/base section).
 
     """
-    unique_projects = _with_unique_order_paths(list(local_projects))
-    if not unique_projects:
-        return
-    for project_dir in unique_projects:
+    for project_dir in _with_unique_order_paths(local_projects):
         if exclude and project_dir.resolve() in exclude:
             continue
-        package_name = _get_package_name(project_dir)
-        section.setdefault("pypi-dependencies", {})[package_name] = {
-            "path": _editable_dependency_path(project_dir, output_file),
-            "editable": True,
-        }
+        direct_key = _get_package_name(project_dir)
+        override_key = canonicalize_name(direct_key)
+        path = _editable_dependency_path(project_dir, output_file)
+        editable = {"path": path, "editable": True}
+        overrides = section.setdefault("pypi-options", {}).setdefault(
+            "dependency-overrides",
+            {},
+        )
+        other_path = overrides.setdefault(override_key, editable)["path"]
+        if other_path != path:
+            msg = (
+                f"Conflicting editable paths for '{override_key}': "
+                f"{other_path!r} and {path!r}"
+            )
+            raise ValueError(msg)
+
+        dependencies = section.setdefault("pypi-dependencies", {})
+        direct_key = next(
+            (key for key in dependencies if canonicalize_name(key) == override_key),
+            direct_key,
+        )
+        existing = dependencies.get(direct_key)
+        if isinstance(existing, dict) and "extras" in existing:
+            editable = {**editable, "extras": existing["extras"]}
+        dependencies[direct_key] = editable
+
+
+def _validate_environment_editables(pixi_data: dict[str, Any]) -> None:
+    """Reject different checkouts of one package in the same Pixi environment."""
+    features = pixi_data.get("feature", {})
+    for env_name, env in pixi_data.get("environments", {"default": []}).items():
+        feature_names = env.get("features", []) if isinstance(env, dict) else env
+        sections = [features[name] for name in feature_names]
+        if not isinstance(env, dict) or not env.get("no-default-feature", False):
+            sections.insert(0, pixi_data)
+
+        paths: dict[str, str] = {}
+        for section in sections:
+            overrides = section.get("pypi-options", {}).get("dependency-overrides", {})
+            for package, spec in overrides.items():
+                path = spec["path"]
+                other_path = paths.setdefault(package, path)
+                if other_path != path:
+                    msg = (
+                        f"Conflicting editable paths for '{package}' in environment "
+                        f"'{env_name}': {other_path!r} and {path!r}"
+                    )
+                    raise ValueError(msg)
 
 
 def _unmanaged_installable_local_project_dir(
@@ -1138,7 +1179,7 @@ def generate_pixi_toml(
     # Filter target sections to only include platforms in the project's platforms list
     _filter_targets_by_platforms(pixi_data, set(final_platforms))
 
-    # Write the pixi.toml file
+    _validate_environment_editables(pixi_data)
     _write_pixi_toml(pixi_data, output_file, verbose=verbose)
 
 

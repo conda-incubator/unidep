@@ -1151,11 +1151,17 @@ pixi run <cmd>
 - PyPI deps in `[pypi-dependencies]`
 - Selector/platform-specific deps in `[target.<platform>.dependencies]` and/or `[target.<platform>.pypi-dependencies]`
 - Optional dependency groups as Pixi features (`[feature.<group>.*]`)
-- Local installable projects as editable path deps:
+- Local installable projects as editable path deps with matching overrides (Pixi >= 0.50.0):
   ```toml
   [pypi-dependencies]
   my_pkg = { path = "./relative/path", editable = true }
+
+  [pypi-options.dependency-overrides]
+  my-pkg = { path = "./relative/path", editable = true }
   ```
+
+Each override is scoped to the same feature (or root) as its editable dependency, so transitive references can resolve to the local checkout.
+uv replaces matched requirements with the override, so extras requested transitively (such as `my-pkg[extra]`) are not automatically preserved.
 
 In monorepo mode (multiple input files), UniDep builds feature sections per discovered project and composes environments from those features.
 
