@@ -101,11 +101,7 @@ def _pop_unused_platforms_and_maybe_expand_none(
         platform_data.pop(_platform)
 
 
-def _maybe_new_spec_with_combined_pinnings(
-    specs: list[Spec],
-    *,
-    strict_conda_prefix: bool = False,
-) -> Spec:
+def _maybe_new_spec_with_combined_pinnings(specs: list[Spec]) -> Spec:
     pinned_specs = [m for m in specs if m.pin is not None]
     if len(pinned_specs) == 1:
         return pinned_specs[0]
@@ -116,7 +112,6 @@ def _maybe_new_spec_with_combined_pinnings(
             pins,
             name=first.name,
             which=first.which,
-            strict_conda_prefix=strict_conda_prefix,
         )
         return Spec(
             name=first.name,
@@ -283,7 +278,6 @@ def _check_pinning_bounds(
     error_message: str,
     *,
     conda_prefix: str | None,
-    strict_conda_prefix: bool,
 ) -> None:
     constraints = [
         (pin, *_parse_pinning(pin)) for pin in pinnings if not pin.startswith("=")
@@ -299,10 +293,6 @@ def _check_pinning_bounds(
                 (conda_prefix, ">=", version.Version(f"{prefix}.dev0")),
                 (conda_prefix, "<", version.Version(f"{next_prefix}.dev0")),
             ]
-        elif strict_conda_prefix:
-            msg = f"Cannot safely combine Conda prefix '{conda_prefix}' with bounds."
-            raise VersionConflictError(msg)
-        # In a single platform's export, Conda can handle unmodeled prefixes.
 
     exclusions = {ver: pin for pin, op, ver in constraints if op == "!="}
     for first, second in combinations(constraints, 2):
@@ -325,9 +315,8 @@ def combine_version_pinnings(
     *,
     name: str | None = None,
     which: CondaPip = "conda",
-    strict_conda_prefix: bool = False,
 ) -> str:
-    """Combine version pins, checking opaque Conda prefixes only in strict mode."""
+    """Combine compatible version pins without losing constraints."""
     pinnings = [p for p in pinnings if p != ""]
     pinnings = _split_pinnings(pinnings)
     pinnings = _deduplicate(pinnings)
@@ -397,6 +386,5 @@ def combine_version_pinnings(
         non_redundant_pinnings,
         err_msg,
         conda_prefix=max(exact_pinnings, key=len) if exact_pinnings else None,
-        strict_conda_prefix=strict_conda_prefix,
     )
     return ",".join(non_redundant_pinnings)

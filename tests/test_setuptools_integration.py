@@ -180,8 +180,6 @@ def test_deps_exports_portable_markers_and_keeps_local_paths_in_extras(
           - pip: pyobjc # [osx]
         optional_dependencies:
           local: [./child]
-          fallback: [{local: ./child, pypi: child>=2}]
-          remote: [{local: ./child, pypi: child>=2, use: pypi}]
         """),
     )
     monkeypatch.setenv("UNIDEP_SKIP_LOCAL_DEPS", skip)
@@ -193,18 +191,10 @@ def test_deps_exports_portable_markers_and_keeps_local_paths_in_extras(
         "pyobjc; sys_platform == 'darwin' and platform_machine == 'arm64'",
     ]
     if skip == "0":
-        assert deps.extras == {
-            "local": [f"child @ {child.as_uri()}"],
-            "fallback": [f"child @ {child.as_uri()}"],
-            "remote": ["child >=2"],
-        }
+        assert deps.extras == {"local": [f"child @ {child.as_uri()}"]}
         assert not capsys.readouterr().out
     else:
-        assert deps.extras == {
-            "local": [],
-            "fallback": ["child>=2"],
-            "remote": ["child >=2"],
-        }
+        assert deps.extras == {"local": []}
         assert "Parsing" in capsys.readouterr().out
 
 
@@ -319,8 +309,7 @@ def test_optional_installable_project_exports_reference_and_managed_requirements
     (child / "requirements.yaml").write_text("dependencies: [helper-runtime]\n")
     root = tmp_path / "requirements.yaml"
     root.write_text(
-        "dependencies: [base]\n"
-        "optional_dependencies: {dev: [{local: ./child, pypi: child>=2}]}\n",
+        "dependencies: [base]\noptional_dependencies: {dev: [./child]}\n",
     )
 
     deps = get_python_dependencies(root, include_local_dependencies=True)
@@ -453,12 +442,8 @@ def test_pip_export_allocates_distinct_ids_for_includes_and_fallbacks(
     root = tmp_path / "requirements.yaml"
     root.write_text(
         textwrap.dedent("""\
-        optional_dependencies:
-          dev:
-            - coverage
-            - ./shared/requirements.yaml
-            - local: ./missing
-              pypi: ruff>=1
+        local_dependencies: [{local: ./missing, pypi: ruff>=1}]
+        optional_dependencies: {dev: [coverage, ./shared/requirements.yaml]}
         """),
     )
     with patch(
@@ -466,6 +451,7 @@ def test_pip_export_allocates_distinct_ids_for_includes_and_fallbacks(
         wraps=filter_python_dependencies,
     ) as export:
         result = get_python_dependencies(root, include_local_dependencies=True)
-    assert result.extras["dev"] == ["coverage", "pytest", "ruff>=1"]
-    entries = export.call_args.args[0]
+    assert result.dependencies == ["ruff >=1"]
+    assert result.extras["dev"] == ["coverage", "pytest"]
+    entries = [entry for call in export.call_args_list for entry in call.args[0]]
     assert len({entry.identifier for entry in entries}) == len(entries) == 3

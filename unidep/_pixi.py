@@ -16,8 +16,7 @@ from unidep._dependencies_parsing import (
     DependencyEntry,
     _effective_local_dependencies,
     _load,
-    _LocalDependencyScope,
-    _scoped_local_dependencies,
+    _local_dependencies_by_group,
     _selected_optional_groups,
     _try_parse_local_dependency_requirement_file,
     get_local_dependencies,
@@ -37,8 +36,9 @@ from unidep.utils import (
 if TYPE_CHECKING:
     from typing import Optional, Union
 
-    from unidep._dependencies_parsing import ParsedRequirements, _ExtraScopes
+    from unidep._dependencies_parsing import ParsedRequirements
     from unidep.platform_definitions import Spec
+    from unidep.utils import LocalDependency
 
     if sys.version_info >= (3, 10):
         from typing import TypeAlias
@@ -319,18 +319,18 @@ class LocalDependencyGraph(NamedTuple):
 
 def _walk_local_scope(
     root: PathWithExtras,
-    root_scope: _LocalDependencyScope,
+    root_dependencies: list[LocalDependency],
     yaml: YAML,
-    extra_scopes: _ExtraScopes,
+    overrides: dict[Path, LocalDependency],
 ) -> tuple[list[PathWithExtras], list[Path]]:
-    """Collect reachable managed and unmanaged projects in one override scope."""
-    queue: deque[tuple[PathWithExtras, _LocalDependencyScope]] = deque()
+    """Collect reachable managed and unmanaged projects for one root group."""
+    queue: deque[PathWithExtras] = deque()
     nodes: dict[PathWithExtras, None] = {}
     unmanaged_nodes: dict[Path, None] = {}
-    scope_seen = {(root, root_scope.scope_id)}
+    seen = {root}
 
-    def _enqueue(node: PathWithExtras, scope: _LocalDependencyScope) -> None:
-        for dep in scope.dependencies:
+    def _enqueue(node: PathWithExtras, dependencies: list[LocalDependency]) -> None:
+        for dep in dependencies:
             if dep.use != "local":
                 continue
             target = _try_parse_local_dependency_requirement_file(
@@ -338,31 +338,28 @@ def _walk_local_scope(
                 local_dependency=dep.local,
             )
             if target is not None:
-                queue.append((target.canonicalized(), scope))
+                queue.append(target.canonicalized())
             elif unmanaged := _unmanaged_installable_local_project_dir(
                 base_dir=node.path.parent,
                 local_dependency=dep.local,
             ):
                 unmanaged_nodes[unmanaged] = None
 
-    _enqueue(root, root_scope)
+    _enqueue(root, root_dependencies)
     while queue:
-        node, local_scope = queue.popleft()
-        key = (node, local_scope.scope_id)
-        if key in scope_seen:
+        node = queue.popleft()
+        if node in seen:
             continue
-        scope_seen.add(key)
-        if node != root:
-            nodes[node] = None
+        seen.add(node)
+        nodes[node] = None
         data = _load(node.path, yaml)
-        for _, scope in _scoped_local_dependencies(
+        for _, dependencies in _local_dependencies_by_group(
             data,
             _selected_optional_groups(data, node.extras),
-            path=node.path,
-            local_scope=local_scope,
-            extra_scopes=extra_scopes,
+            base_dir=node.path.parent,
+            overrides=overrides,
         ):
-            _enqueue(node, scope)
+            _enqueue(node, dependencies)
     return list(nodes), list(unmanaged_nodes)
 
 
@@ -371,8 +368,7 @@ def _discover_local_dependency_graph(
 ) -> LocalDependencyGraph:
     """Collect transitive local dependencies separately for each root and extra."""
     yaml = YAML(typ="rt")
-    base_scope = _LocalDependencyScope([], {})
-    extra_scopes: _ExtraScopes = {}
+    overrides: dict[Path, LocalDependency] = {}
     roots = [
         parse_folder_or_filename(req_file).canonicalized()
         for req_file in requirements_files
@@ -388,7 +384,7 @@ def _discover_local_dependency_graph(
         _effective_local_dependencies(
             get_local_dependencies(_load(root.path, yaml)),
             base_dir=root.path.parent,
-            overrides=base_scope.overrides,
+            overrides=overrides,
         )
 
     for root in roots:
@@ -396,14 +392,13 @@ def _discover_local_dependency_graph(
         selected_groups = _selected_optional_groups(data, root.extras)
         required: list[PathWithExtras] = []
         required_unmanaged: list[Path] = []
-        for group, scope in _scoped_local_dependencies(
+        for group, dependencies in _local_dependencies_by_group(
             data,
             data.get("optional_dependencies", {}),
-            path=root.path,
-            local_scope=base_scope,
-            extra_scopes=extra_scopes,
+            base_dir=root.path.parent,
+            overrides=overrides,
         ):
-            nodes, unmanaged = _walk_local_scope(root, scope, yaml, extra_scopes)
+            nodes, unmanaged = _walk_local_scope(root, dependencies, yaml, overrides)
             discovered.update(dict.fromkeys(nodes))
             if group is None or group in selected_groups:
                 required.extend(nodes)

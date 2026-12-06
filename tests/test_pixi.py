@@ -3635,37 +3635,6 @@ def test_pixi_monorepo_optional_aggregator_transitive_deps_in_env(
     )
 
 
-@pytest.mark.parametrize("select_extra", [False, True])
-def test_pixi_monorepo_optional_pypi_fallback_is_scoped(
-    tmp_path: Path,
-    *,
-    select_extra: bool,
-) -> None:
-    app, other = _setup_app_lib_other(
-        tmp_path,
-        """\
-        - local: ./helper
-          pypi: pytest>=7
-          use: pypi
-        - local: ../lib
-        """,
-    )
-    if select_extra:
-        app = Path(f"{app}[dev]")
-    data = _generate_and_load(tmp_path / "pixi.toml", app, other)
-    features = data["feature"]
-    envs = data["environments"]
-    if select_extra:
-        assert features["app"]["pypi-dependencies"] == {"pytest": ">=7"}
-        assert "app-dev" not in features
-        assert "lib" in envs["default"]
-    else:
-        assert "pytest" not in features["app"].get("pypi-dependencies", {})
-        assert features["app-dev"]["pypi-dependencies"] == {"pytest": ">=7"}
-        assert "lib" not in envs["default"]
-        assert "lib" in envs["app-dev"]
-
-
 @pytest.mark.parametrize("platforms", ["", 'platforms = ["linux-64"]'])
 def test_pixi_rejects_pep508_marked_project_dependencies(
     tmp_path: Path,
@@ -3691,55 +3660,6 @@ def test_pixi_rejects_pep508_marked_project_dependencies(
     ):
         generate_pixi_toml(project, output_file=output)
     assert not output.exists()
-
-
-def test_pixi_selected_root_extra_cannot_skip_base_local_dependency(
-    tmp_path: Path,
-) -> None:
-    app, other = _setup_app_lib_other(tmp_path, "- {local: ../lib, use: skip}\n")
-    app.write_text(app.read_text() + "local_dependencies: [../lib]\n")
-    data = _generate_and_load(tmp_path / "pixi.toml", Path(f"{app}[dev]"), other)
-    assert "lib" in data["environments"]["default"]
-
-
-@pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("select_extra", [False, True])
-def test_pixi_shared_child_keeps_reachability_per_root_scope(
-    tmp_path: Path,
-    *,
-    reverse: bool,
-    select_extra: bool,
-) -> None:
-    app, other = _setup_app_lib_other(
-        tmp_path,
-        "- ../lib\n- {local: ../vendor, use: skip}\n",
-    )
-    child = tmp_path / "lib" / "requirements.yaml"
-    child.write_text(child.read_text() + "local_dependencies: [../vendor]\n")
-    other.write_text(other.read_text() + "local_dependencies: [../lib]\n")
-    vendor = tmp_path / "vendor"
-    vendor.mkdir()
-    _write_file(
-        vendor / "setup.py",
-        "from setuptools import setup; setup(name='vendor')\n",
-    )
-    _write_file(
-        tmp_path / "vendor" / "requirements.yaml",
-        "dependencies: [vendor-runtime]\n",
-    )
-
-    paths = (Path(f"{app}[dev]") if select_extra else app, other)
-    if reverse:
-        paths = paths[::-1]
-    data = _generate_and_load(tmp_path / "pixi.toml", *paths)
-    environments = data["environments"]
-    assert set(environments["default"]) == {"app", "lib", "other", "vendor"}
-    if not select_extra:
-        assert set(environments["app-dev"]) == {"app", "lib"}
-
-    single = _generate_and_load(tmp_path / "pixi.toml", Path(f"{app}[dev]"))
-    assert set(single["dependencies"]) == {"pandas", "numpy"}
-    assert "vendor" not in single.get("pypi-dependencies", {})
 
 
 @pytest.mark.parametrize("multi_file", [False, True])

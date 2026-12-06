@@ -37,7 +37,6 @@ if TYPE_CHECKING:
 
     from setuptools import Distribution
 
-    from unidep._dependencies_parsing import _LocalDependencyScope
     from unidep.platform_definitions import Platform, Spec
     from unidep.utils import LocalDependency
 
@@ -173,7 +172,8 @@ def get_python_dependencies(
             raise
         return Dependencies(dependencies=[], extras={})
 
-    local_scopes: dict[str | None, _LocalDependencyScope] = {}
+    local_dependencies: dict[str | None, list[LocalDependency]] = {}
+    overrides: dict[Path, LocalDependency] = {}
     identifiers = count()
     requirements = _parse_requirements_internal(
         p.path,
@@ -183,15 +183,15 @@ def get_python_dependencies(
         verbose=verbose,
         extras="*",
         include_local_dependencies=include_local_dependencies,
-        root_local_scopes=local_scopes,
+        root_local_dependencies=local_dependencies,
+        overrides=overrides,
         identifiers=identifiers,
     )
     overwrite = _parse_overwrite_pins(overwrite_pins or [])
 
     def _export(entries: list[DependencyEntry], group: str | None) -> list[str]:
-        scope = local_scopes[group]
         direct, fallbacks, includes = _build_local_requirements(
-            scope.dependencies,
+            local_dependencies[group],
             p.path.parent,
             include_local_dependencies=include_local_dependencies,
             resolve_includes=group is not None,
@@ -207,7 +207,7 @@ def get_python_dependencies(
                 overwrite_pins=overwrite_pins,
                 skip_dependencies=skip_dependencies,
                 verbose=verbose,
-                inherited_local_overrides=scope.overrides,
+                overrides=overrides.copy(),
                 identifiers=identifiers,
             )
             entries.extend(included.dependency_entries)
@@ -227,17 +227,12 @@ def get_python_dependencies(
             source_file=p.path,
             optional_group=group,
         )
-        # Preserve the spelling of existing compact PyPI fallbacks if unchanged.
-        raw_fallbacks = {dep["pip"] for dep in fallbacks}
-        return [
-            compact if (compact := dep.replace(" ", "", 1)) in raw_fallbacks else dep
-            for dep in filter_python_dependencies(entries, group_platforms)
-        ] + direct
+        return filter_python_dependencies(entries, group_platforms) + direct
 
     dependencies = _export(requirements.dependency_entries, None)
     extras = {
         group: _export(requirements.optional_dependency_entries.get(group, []), group)
-        for group in local_scopes
+        for group in local_dependencies
         if group is not None
     }
 

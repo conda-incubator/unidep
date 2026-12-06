@@ -176,50 +176,22 @@ def test_requires_unidep_accepts_prerelease_in_range(
     assert "numpy" in parse_requirements(path).requirements
 
 
-@pytest.mark.parametrize("platform", ["noarch", "nope"])
-def test_rejects_invalid_declared_platform(tmp_path: Path, platform: str) -> None:
+def test_requires_unidep_checks_version_before_future_schema(tmp_path: Path) -> None:
     path = tmp_path / "requirements.yaml"
-    path.write_text(f"platforms: [{platform}]\n")
-    with pytest.raises(ValueError, match=f"Invalid platform.*{platform}"):
+    path.write_text('requires_unidep: ">=99"\nfuture_key: true\ndependencies: {}\n')
+    with pytest.raises(RuntimeError, match="Upgrade unidep"):
         parse_requirements(path)
 
 
-@pytest.mark.parametrize(
-    "text",
-    [
-        "dependencies: [{conda: foo, pipp: foo}]\n",
-        "optional_dependencies: {dev: [{pipp: foo}]}\n",
-        "optional_dependencies: {dev: [{local: ./foo, pipp: foo}]}\n",
-    ],
-)
-def test_rejects_unknown_dependency_key(tmp_path: Path, text: str) -> None:
+def test_accepts_extra_config_keys_and_new_platforms(tmp_path: Path) -> None:
     path = tmp_path / "requirements.yaml"
-    path.write_text(text)
-    with pytest.raises(ValueError, match="Unknown dependency keys.*pipp"):
-        parse_requirements(path)
-
-
-@pytest.mark.parametrize(
-    ("filename", "content", "message"),
-    [
-        (
-            "pyproject.toml",
-            "[tool.unidep]\noptional-dependencies = {}\n",
-            r"\[tool.unidep\].*Use `optional_dependencies`",
-        ),
-        ("requirements.yaml", "unknown: []\n", "Unknown UniDep keys.*unknown"),
-    ],
-)
-def test_rejects_unknown_config_key(
-    tmp_path: Path,
-    filename: str,
-    content: str,
-    message: str,
-) -> None:
-    path = tmp_path / filename
-    path.write_text(content)
-    with pytest.raises(ValueError, match=message):
-        parse_requirements(path)
+    path.write_text(
+        "version: 1\nprefix: ./venv\ncomment: metadata\nplatforms: [win-arm64]\n"
+        "dependencies: [{conda: numpy, comment: ignored}]\n",
+    )
+    parsed = parse_requirements(path)
+    assert parsed.platforms == ["win-arm64"]
+    assert set(parsed.requirements) == {"numpy"}
 
 
 @pytest.mark.parametrize(

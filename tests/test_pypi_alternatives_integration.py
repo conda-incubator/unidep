@@ -96,7 +96,7 @@ def test_build_with_pypi_alternatives(
 
     assert "numpy" in deps.dependencies
     # Should use PyPI alternative since local path doesn't exist
-    assert "company-local-dep==1.0.0" in deps.dependencies
+    assert "company-local-dep ==1.0.0" in deps.dependencies
     assert not any("file://" in dep for dep in deps.dependencies)
 
 
@@ -240,7 +240,7 @@ def test_skip_local_deps_env_var_emits_pypi_fallback_for_wheel_metadata(
         for dependency in _deps(project / "pyproject.toml").dependencies
     )
 
-    assert "Requires-Dist: core-pkg>=1.0" in metadata
+    assert "Requires-Dist: core-pkg >=1.0" in metadata
     assert "core-helper" not in metadata
     assert "file://" not in metadata
 
