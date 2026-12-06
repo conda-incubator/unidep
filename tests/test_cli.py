@@ -31,7 +31,6 @@ from unidep._cli import (
     _capitalize_dir,
     _check_conda_prefix,
     _collect_available_optional_dependency_groups,
-    _collect_selected_conda_like_platforms,
     _conda_dependencies_with_required_pip,
     _conda_env_list,
     _conda_info,
@@ -55,6 +54,7 @@ from unidep._cli import (
 )
 from unidep._dependencies_parsing import parse_requirements
 from unidep._setuptools_integration import _deps
+from unidep.utils import collect_selector_platforms
 
 REPO_ROOT = Path(__file__).parent.parent
 
@@ -1207,7 +1207,7 @@ def test_flatten_selected_dependency_entries_includes_optional_groups(
     ]
 
 
-def test_collect_selected_conda_like_platforms_uses_both_source_selectors(
+def test_collect_selector_platforms_uses_both_source_selectors(
     tmp_path: Path,
 ) -> None:
     req_file = tmp_path / "requirements.yaml"
@@ -1227,14 +1227,14 @@ def test_collect_selected_conda_like_platforms_uses_both_source_selectors(
         requirements.optional_dependency_entries,
     )
 
-    assert _collect_selected_conda_like_platforms(entries) == [
+    assert collect_selector_platforms(entries) == [
         "linux-64",
         "osx-64",
         "osx-arm64",
     ]
 
 
-def test_collect_selected_conda_like_platforms_preserves_selector_platforms(
+def test_collect_selector_platforms_preserves_selector_platforms(
     tmp_path: Path,
 ) -> None:
     req_file = tmp_path / "requirements.yaml"
@@ -1254,7 +1254,7 @@ def test_collect_selected_conda_like_platforms_preserves_selector_platforms(
         requirements.optional_dependency_entries,
     )
 
-    assert _collect_selected_conda_like_platforms(entries) == [
+    assert collect_selector_platforms(entries) == [
         "osx-64",
         "osx-arm64",
     ]

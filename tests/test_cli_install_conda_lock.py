@@ -344,6 +344,39 @@ def test_install_checks_locked_version_for_deferred_conda_requirement(
         mock_subprocess_run.assert_not_called()
 
 
+@pytest.mark.parametrize(("version", "satisfied"), [("1.26.4", False), ("2.0", True)])
+def test_install_checks_the_locked_alternatives_own_pin(
+    partial_install: tuple[Path, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    mock_subprocess_run: Mock,
+    capsys: pytest.CaptureFixture[str],
+    version: str,
+    *,
+    satisfied: bool,
+) -> None:
+    lock, args = partial_install
+    lock.with_name("requirements.yaml").write_text(
+        "dependencies:\n  - conda: numpy >=1.26\n    pip: numpy >=2\n",
+    )
+    lock.write_text(
+        'metadata:\n  custom_metadata:\n    unidep.skipped_dependencies: \'{"linux-64": ["numpy"]}\'\n'
+        f"package:\n  - {{name: numpy, manager: pip, platform: linux-64, version: '{version}'}}\n",
+    )
+    monkeypatch.setattr(sys, "argv", [*args, "--skip-local"])
+    if satisfied:
+        main()
+        mock_subprocess_run.assert_called_once()
+    else:
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == 1
+        assert (
+            "does not satisfy Conda dependencies on linux-64: numpy"
+            in capsys.readouterr().err
+        )
+        mock_subprocess_run.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "malformed",
     [

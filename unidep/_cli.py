@@ -13,18 +13,14 @@ import itertools
 import json
 import os
 import platform
-import re
 import shutil
 import subprocess
 import sys
 import time
-from contextlib import suppress
 from importlib import resources as importlib_resources
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, cast, get_args
 
-from packaging.specifiers import InvalidSpecifier, SpecifierSet
-from packaging.version import InvalidVersion, Version
 from ruamel.yaml import YAML
 
 from unidep._cli_output import print_command, print_phase, rich_class
@@ -35,6 +31,7 @@ from unidep._conda_env import (
 from unidep._conda_lock import (
     PartialLockError,
     conda_lock_command,
+    plan_lock_repair,
     read_lock_exclusions,
 )
 from unidep._dependencies_parsing import (
@@ -44,11 +41,9 @@ from unidep._dependencies_parsing import (
     parse_local_dependencies,
     parse_requirements,
 )
-from unidep._dependency_selection import select_conda_like_requirements
 from unidep._doctor import run_doctor_command
 from unidep._pip_indices import (
     MissingPipIndexEnvironmentVariablesError,
-    _validate_pip_indices_env_vars,
     format_command_for_display,
     prepare_pip_index_arguments,
     redact_command_for_exception,
@@ -62,26 +57,21 @@ from unidep._version import __version__
 from unidep.platform_definitions import Platform
 from unidep.utils import (
     add_comment_to_file,
-    dependency_name_key,
-    dependency_name_keys,
+    collect_selector_platforms,
     escape_unicode,
-    format_pip_requirement,
     get_package_version,
     identify_current_platform,
     is_pip_installable,
     parse_folder_or_filename,
     parse_package_str,
     resolve_platforms,
-    split_pip_marker,
     warn,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from unidep._conda_lock import LockExclusions
     from unidep._pip_indices import PipIndexArguments
-    from unidep.platform_definitions import Spec
     from unidep.utils import PathWithExtras
 
 try:  # pragma: no cover
@@ -97,8 +87,6 @@ except ImportError:  # pragma: no cover
     from argparse import HelpFormatter as _HelpFormatter  # type: ignore[assignment]
 
 _DEP_FILES = "`requirements.yaml` or `pyproject.toml`"
-_CONDA_NUMERIC_VERSION = re.compile(r"[0-9]+(?:\.[0-9]+)*")
-_CONDA_NUMERIC_PIN = re.compile(rf"(?:==|!=|[<>]=?)\s*{_CONDA_NUMERIC_VERSION.pattern}")
 CondaExecutable = Literal["conda", "mamba", "micromamba"]
 
 
@@ -167,21 +155,6 @@ def _merge_optional_dependency_extras(
 
     selected_groups = list(dict.fromkeys(optional_dependencies))
     return [selected_groups.copy() for _ in found_files]
-
-
-def _collect_selected_conda_like_platforms(
-    entries: list[DependencyEntry],
-) -> list[Platform]:
-    """Collect all platforms referenced directly by dependency selectors."""
-    selector_platforms: set[Platform] = set()
-    for entry in entries:
-        for spec in (entry.conda, entry.pip):
-            if spec is None or spec.selector is None:
-                continue
-            entry_platforms = spec.platforms()
-            if entry_platforms is not None:
-                selector_platforms.update(entry_platforms)
-    return sorted(selector_platforms)
 
 
 def _add_common_args(  # noqa: PLR0912, C901
@@ -361,9 +334,9 @@ def _add_common_args(  # noqa: PLR0912, C901
             "-f",
             "--conda-lock-file",
             type=Path,
-            help="Path to the `conda-lock.yml` file to use for creating the new"
-            " environment. Assumes that the lock file contains all dependencies."
-            " Must be used with `--conda-env-name` or `--conda-env-prefix`.",
+            help="Path to a Conda lock file to create the environment from. For a"
+            " partial lock, deferred pip dependencies are installed from the source"
+            " files. Must be used with `--conda-env-name` or `--conda-env-prefix`.",
         )
     if "no-uv" in options:
         sub_parser.add_argument(
@@ -1303,80 +1276,6 @@ def _conda_dependencies_with_required_pip(
     return dependencies
 
 
-def _locked_version_satisfies(versions: set[str], required: Spec) -> bool:
-    pin = required.pin or ""
-    if required.which == "pip":
-        pin, _ = split_pip_marker(pin)
-    if not pin:
-        return True
-
-    tokens = [token.strip() for token in pin.split(",")]
-    if required.which == "conda":
-        # Only compare within the subset where Conda and PEP 440 agree.
-        if not all(_CONDA_NUMERIC_PIN.fullmatch(token) for token in tokens):
-            return False
-        versions = {v for v in versions if _CONDA_NUMERIC_VERSION.fullmatch(v)}
-    else:
-        tokens = [
-            f"={token}"
-            if token.startswith("=") and not token.startswith("==")
-            else token
-            for token in tokens
-        ]
-    try:
-        specifiers = SpecifierSet(",".join(tokens))
-    except InvalidSpecifier:
-        return False
-    for version in versions:
-        with suppress(InvalidVersion):
-            if specifiers.contains(Version(version), prereleases=True):
-                return True
-    return False
-
-
-def plan_lock_repair(
-    entries: list[DependencyEntry],
-    platform: Platform,
-    exclusions: LockExclusions | None,
-    *,
-    skip_pip: bool,
-    skip_conda: bool,
-) -> tuple[list[str], list[str]]:
-    """Plan repairs from active source winners, not from lock metadata alone."""
-    if exclusions is None or not exclusions.skipped or (skip_pip and skip_conda):
-        return [], []
-
-    def is_locked(spec: Spec, required: Spec) -> bool:
-        versions = exclusions.locked.get(
-            (spec.which, dependency_name_key(spec.name, spec.which)),
-        )
-        return bool(versions and _locked_version_satisfies(versions, required))
-
-    allowlist = dependency_name_keys(exclusions.skipped)
-    pip_specs = []
-    conda_names = []
-    selected = select_conda_like_requirements(entries, [platform])
-    for candidate in selected.get(platform, []):
-        spec = candidate.spec
-        if (spec.which, candidate.normalized_name) not in allowlist:
-            continue
-        if not any(req.extras for req in candidate.requirements) and (
-            is_locked(spec, spec)
-            or any(
-                (alt := req.alternative) is not None
-                and platform in (alt.platforms() or [platform])
-                and is_locked(alt, spec)
-                for req in candidate.requirements
-            )
-        ):
-            continue
-        if spec.which == "pip" and not skip_pip:
-            pip_specs.append(format_pip_requirement(spec.name_with_pin(is_pip=True)))
-        elif spec.which == "conda" and not skip_conda:
-            conda_names.append(spec.name)
-    return pip_specs, conda_names
-
-
 def _install_command(  # noqa: PLR0912, PLR0915
     *files: Path,
     conda_executable: CondaExecutable | None,
@@ -1763,7 +1662,6 @@ def _merge_command(
     verbose: bool,
     optional_dependencies: list[str] | None = None,
     all_optional_dependencies: bool = False,
-    validate_pip_indices: bool = False,
 ) -> None:  # pragma: no cover
     # When using stdout, suppress verbose output
     verbose = verbose and not stdout
@@ -1802,7 +1700,7 @@ def _merge_command(
     platforms = resolve_platforms(
         requested_platforms=platforms,
         declared_platforms=requirements.platforms,
-        selector_platforms=_collect_selected_conda_like_platforms(env_entries),
+        selector_platforms=collect_selector_platforms(env_entries),
     )
     env_spec = create_conda_env_specification(
         env_entries,
@@ -1811,8 +1709,6 @@ def _merge_command(
         platforms,
         selector=selector,
     )
-    if validate_pip_indices and env_spec.pip:
-        _validate_pip_indices_env_vars(env_spec.pip_indices)
     output_file = None if stdout else output
     write_conda_environment_file(env_spec, output_file, name, verbose=verbose)
     if output_file:

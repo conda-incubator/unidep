@@ -25,7 +25,6 @@ from unidep.platform_definitions import (
     PEP508_MARKERS,
     Platform,
     Selector,
-    Spec,
     platforms_from_selector,
     validate_selector,
 )
@@ -33,6 +32,7 @@ from unidep.platform_definitions import (
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
+    from unidep._dependencies_parsing import DependencyEntry
     from unidep.platform_definitions import CondaPip
 
 if sys.version_info >= (3, 11):
@@ -137,24 +137,19 @@ def identify_current_platform() -> Platform:
 
 
 def collect_selector_platforms(
-    requirements: dict[str, list[Spec]],
-    optional_dependencies: dict[str, dict[str, list[Spec]]] | None = None,
+    *entry_groups: Iterable[DependencyEntry],
 ) -> list[Platform]:
     """Collect all platforms referenced by dependency selectors."""
-    selector_platforms: set[Platform] = set()
-
-    def _collect(specs_by_name: dict[str, list[Spec]]) -> None:
-        for specs in specs_by_name.values():
-            for spec in specs:
-                if spec.selector is None:
-                    continue
-                selector_platforms.update(platforms_from_selector(spec.selector))
-
-    _collect(requirements)
-    if optional_dependencies is not None:
-        for optional_specs in optional_dependencies.values():
-            _collect(optional_specs)
-    return sorted(selector_platforms)
+    return sorted(
+        {
+            platform
+            for entries in entry_groups
+            for entry in entries
+            for spec in (entry.conda, entry.pip)
+            if spec is not None
+            for platform in spec.platforms() or ()
+        },
+    )
 
 
 def resolve_platforms(

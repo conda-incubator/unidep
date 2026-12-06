@@ -25,7 +25,7 @@ from unidep._conda_lock import (
     _parse_conda_lock_packages,
     conda_lock_command,
 )
-from unidep.utils import dependency_name_keys, remove_top_comments
+from unidep.utils import remove_top_comments
 
 if TYPE_CHECKING:
     from unidep.platform_definitions import CondaPip, Platform
@@ -85,12 +85,27 @@ def test_conda_lock_command(tmp_path: Path) -> None:
     ]
 
 
-def test_conda_lock_command_pip_package_with_conda_dependency(tmp_path: Path) -> None:
+@pytest.mark.parametrize("skip_pybind11", [False, True])
+def test_conda_lock_command_pip_package_with_conda_dependency(
+    tmp_path: Path,
+    *,
+    skip_pybind11: bool,
+) -> None:
     folder = tmp_path / "test-pip-package-with-conda-dependency"
     shutil.copytree(
         Path(__file__).parent / "test-pip-package-with-conda-dependency",
         folder,
     )
+    if skip_pybind11:
+        conda_source = folder / "project1" / "requirements.yaml"
+        conda_source.write_text(
+            conda_source.read_text().replace("- pybind11", "- conda: pybind11"),
+        )
+        pip_sibling = folder / "project3"
+        pip_sibling.mkdir()
+        (pip_sibling / "requirements.yaml").write_text(
+            "dependencies:\n  - pip: PyBind11\n",
+        )
     with patch("unidep._conda_lock._run_conda_lock", return_value=None):
         conda_lock_command(
             depth=1,
@@ -102,7 +117,7 @@ def test_conda_lock_command_pip_package_with_conda_dependency(tmp_path: Path) ->
             check_input_hash=True,
             ignore_pins=[],
             overwrite_pins=[],
-            skip_dependencies=[],
+            skip_dependencies=["PyBind11"] if skip_pybind11 else [],
             extra_flags=[],
         )
     with YAML(typ="safe") as yaml:
@@ -166,6 +181,7 @@ def test_conda_lock_command_pip_package_with_conda_dependency(tmp_path: Path) ->
         "markupsafe",
         "rsync-time-machine",
     ]
+    assert "custom_metadata" not in lock2["metadata"]
 
 
 @pytest.mark.parametrize("skip", [[], ["CUDA.toolkit[extra]"]])
@@ -279,6 +295,8 @@ def _write_fake_lock_file(
     conda_lock_output: Path,
     packages: list[dict[str, object]],
     platforms: tuple[Platform, ...] = ("linux-64",),
+    *,
+    custom_metadata: dict[str, str] | None = None,
 ) -> None:
     yaml = YAML(typ="rt")
     with conda_lock_output.open("w") as fp:
@@ -290,6 +308,7 @@ def _write_fake_lock_file(
                     "channels": [{"url": "conda-forge", "used_env_vars": []}],
                     "platforms": list(platforms),
                     "sources": ["tmp.environment.yaml"],
+                    **({"custom_metadata": custom_metadata} if custom_metadata else {}),
                 },
                 "package": [
                     {
@@ -334,13 +353,11 @@ dependencies = []
         local_dependencies='    { local = "../core_pkg", pypi = "core-pkg" },\n',
     )
     core_lock = core / "conda-lock.yml"
-    _write_fake_lock_file(core_lock, [])
-    current = YAML(typ="safe").load(core_lock)
-    current["metadata"]["custom_metadata"] = {
-        SKIPPED_KEY: '{"linux-64": ["old"]}',
-        "owner": "core",
-    }
-    YAML(typ="rt").dump(current, core_lock)
+    _write_fake_lock_file(
+        core_lock,
+        [],
+        custom_metadata={SKIPPED_KEY: "malformed", "owner": "stale"},
+    )
 
     def fake_run_conda_lock(
         tmp_env: Path,
@@ -369,6 +386,7 @@ dependencies = []
                     ("zlib", {}),
                 ]
             ],
+            custom_metadata={"owner": "global"},
         )
 
     app_lock = app / "conda-lock.yml"
@@ -396,9 +414,12 @@ dependencies = []
     assert YAML(typ="safe").load(core_lock)["package"] == []
     _assert_custom_metadata(
         app_lock,
-        {SKIPPED_KEY: '{"linux-64": ["PRIVATE_CONFIG[extra]", "private-runtime"]}'},
+        {
+            "owner": "global",
+            SKIPPED_KEY: '{"linux-64": ["PRIVATE_CONFIG[extra]", "private-runtime"]}',
+        },
     )
-    _assert_custom_metadata(core_lock, {"owner": "core"})
+    _assert_custom_metadata(core_lock, {"owner": "global"})
 
 
 @pytest.mark.parametrize("skip", [[], ["private-runtime"]])
@@ -563,6 +584,122 @@ def test_conda_lock_rejects_skipping_pip_bootstrap(
     solver.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "flag",
+    ["-p osx-arm64", "-posx-arm64", "--platform osx-arm64", "--platform=osx-arm64"],
+)
+def test_conda_lock_rejects_forwarded_platform(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    flag: str,
+) -> None:
+    flags = ["--skip-dependency", "private-wheel", "--", *flag.split()]
+    argv = ["unidep", "conda-lock", "-d", str(tmp_path), *flags]
+    monkeypatch.setattr(sys, "argv", argv)
+    with (
+        patch("unidep._conda_lock._run_conda_lock") as solver,
+        pytest.raises(SystemExit) as exc,
+    ):
+        main()
+    assert exc.value.code == 1
+    assert (
+        "Pass `-p` / `--platform` to `unidep conda-lock` before `--`"
+        in capsys.readouterr().err
+    )
+    solver.assert_not_called()
+
+
+@pytest.mark.filterwarnings("ignore::PendingDeprecationWarning:conda_lock")
+def test_conda_lock_only_platform_scoped_bootstrap_has_parseable_dependencies(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (tmp_path / "requirements.yaml").write_text(
+        "dependencies:\n  - pip: private-wheel  # [linux64]\n",
+    )
+    platforms: tuple[Platform, ...] = ("linux-64", "osx-arm64")
+    _write_fake_lock_file(tmp_path / "conda-lock.yml", [], platforms)
+    flags = (
+        "--only-global -p linux-64 -p osx-arm64 --skip-dependency private-wheel".split()
+    )
+    argv = ["unidep", "conda-lock", "-d", str(tmp_path), *flags]
+    monkeypatch.setattr(sys, "argv", argv)
+    with patch("unidep._conda_lock._run_conda_lock"):
+        main()
+    solver_input = tmp_path / "tmp.environment.yaml"
+    assert YAML(typ="safe").load(solver_input)["dependencies"] == ["pip", {}]
+    try:
+        from conda_lock.src_parser.environment_yaml import parse_environment_file
+    except ImportError:  # Optional dependency; assert the wire format either way.
+        return
+    spec = parse_environment_file(solver_input, list(platforms), mapping_url="")
+    assert {
+        target: [dep.name for dep in deps] for target, deps in spec.dependencies.items()
+    } == {
+        "linux-64": ["pip"],
+        "osx-arm64": [],
+    }
+
+
+def test_partial_platform_refresh_applies_pin_overrides_only_to_refreshed_platforms(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "requirements.yaml").write_text(
+        "dependencies:\n  - conda: python-graphviz\n    pip: graphviz >=2\n",
+    )
+    platforms: tuple[Platform, ...] = ("linux-64", "osx-arm64")
+    mac: dict[str, object] = {
+        "name": "graphviz",
+        "manager": "pip",
+        "platform": "osx-arm64",
+        "version": "2",
+        "dependencies": {},
+    }
+    linux: dict[str, object] = {
+        **mac,
+        "name": "python-graphviz",
+        "manager": "conda",
+        "platform": "linux-64",
+    }
+    global_lock = tmp_path / "conda-lock.yml"
+    _write_fake_lock_file(
+        global_lock,
+        [mac, {**mac, "platform": "linux-64"}],
+        platforms,
+    )
+
+    def refresh(
+        solver_input: Path,
+        lock: Path,
+        *,
+        check_input_hash: bool,
+        extra_flags: list[str],
+    ) -> None:
+        assert check_input_hash
+        assert not extra_flags
+        data = YAML(typ="safe").load(solver_input)
+        assert data["platforms"] == ["linux-64"]
+        assert data["dependencies"] == ["python-graphviz"]
+        _write_fake_lock_file(lock, [mac, linux], platforms)
+
+    flags = "--check-input-hash -p linux-64 --ignore-pin graphviz".split()
+    argv = ["unidep", "conda-lock", "-d", str(tmp_path), *flags]
+    monkeypatch.setattr(sys, "argv", argv)
+    with patch("unidep._conda_lock._run_conda_lock", side_effect=refresh):
+        main()
+    data = YAML(typ="safe").load(app / "conda-lock.yml")
+    assert {(p["platform"], p["manager"], p["name"]) for p in data["package"]} == {
+        ("linux-64", "conda", "python-graphviz"),
+        ("osx-arm64", "pip", "graphviz"),
+    }
+    assert "Missing keys" not in capsys.readouterr().out
+
+
 @pytest.mark.parametrize("initial_only_global", [False, True])
 def test_partial_platform_refresh_preserves_other_exclusions(
     tmp_path: Path,
@@ -708,7 +845,6 @@ def test_handle_missing_keys(capsys: pytest.CaptureFixture) -> None:
             locked_keys=locked_keys,
             missing_keys=missing_keys,
             locked=locked,
-            skip_keys={},
         )
         mock.assert_called_once()
 
@@ -732,7 +868,6 @@ def test_handle_missing_keys_adds_matching_conda_package() -> None:
     locked_keys: set[tuple[CondaPip, Platform, str]] = set()
     missing_keys: set[tuple[CondaPip, Platform, str]] = {
         ("pip", "linux-64", "msgpack"),
-        ("pip", "linux-64", "my-private[extra]"),
     }
 
     with patch(
@@ -744,7 +879,6 @@ def test_handle_missing_keys_adds_matching_conda_package() -> None:
             locked_keys=locked_keys,
             missing_keys=missing_keys,
             locked=locked,
-            skip_keys={"linux-64": dependency_name_keys(["My_Private"])},
         )
 
     assert missing_keys == set()
@@ -1002,8 +1136,10 @@ def test_conda_lock_subpackage_uses_selected_same_name_pip_winner(
     output = _conda_lock_subpackage(
         file=req_file,
         lock_spec=lock_spec,
-        channels=["conda-forge"],
-        platforms=["linux-64"],
+        global_metadata={
+            "channels": [{"url": "conda-forge"}],
+            "platforms": ["linux-64"],
+        },
         yaml=YAML(typ="rt"),
     )
 
@@ -1044,8 +1180,10 @@ def test_conda_lock_subpackage_uses_selected_paired_different_name_pip_winner(
     output = _conda_lock_subpackage(
         file=req_file,
         lock_spec=lock_spec,
-        channels=["conda-forge"],
-        platforms=["linux-64"],
+        global_metadata={
+            "channels": [{"url": "conda-forge"}],
+            "platforms": ["linux-64"],
+        },
         yaml=YAML(typ="rt"),
     )
 
@@ -1096,8 +1234,10 @@ def test_conda_lock_subpackage_uses_selected_pip_winner_with_extras(
     output = _conda_lock_subpackage(
         file=req_file,
         lock_spec=lock_spec,
-        channels=["conda-forge"],
-        platforms=["linux-64"],
+        global_metadata={
+            "channels": [{"url": "conda-forge"}],
+            "platforms": ["linux-64"],
+        },
         yaml=YAML(typ="rt"),
     )
 
