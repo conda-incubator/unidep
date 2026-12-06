@@ -1222,12 +1222,7 @@ def test_collect_selector_platforms_uses_both_source_selectors(
     )
 
     requirements = parse_requirements(req_file)
-    entries = _flatten_selected_dependency_entries(
-        requirements.dependency_entries,
-        requirements.optional_dependency_entries,
-    )
-
-    assert collect_selector_platforms(entries) == [
+    assert collect_selector_platforms(requirements.requirements) == [
         "linux-64",
         "osx-64",
         "osx-arm64",
@@ -1249,12 +1244,7 @@ def test_collect_selector_platforms_preserves_selector_platforms(
     )
 
     requirements = parse_requirements(req_file)
-    entries = _flatten_selected_dependency_entries(
-        requirements.dependency_entries,
-        requirements.optional_dependency_entries,
-    )
-
-    assert collect_selector_platforms(entries) == [
+    assert collect_selector_platforms(requirements.requirements) == [
         "osx-64",
         "osx-arm64",
     ]

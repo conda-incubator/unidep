@@ -1700,7 +1700,10 @@ def _merge_command(
     platforms = resolve_platforms(
         requested_platforms=platforms,
         declared_platforms=requirements.platforms,
-        selector_platforms=collect_selector_platforms(env_entries),
+        selector_platforms=collect_selector_platforms(
+            requirements.requirements,
+            requirements.optional_dependencies,
+        ),
     )
     env_spec = create_conda_env_specification(
         env_entries,

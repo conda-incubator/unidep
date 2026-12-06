@@ -54,6 +54,7 @@ if TYPE_CHECKING:
     from ruamel.yaml.comments import CommentedSeq
 
     from unidep._dependencies_parsing import ParsedRequirements
+    from unidep._dependency_selection import MergedSourceCandidate
     from unidep.platform_definitions import CondaPip, Platform
 
     _SkipKeys = dict[tuple[CondaPip, str], set[str]]
@@ -127,18 +128,18 @@ def read_lock_exclusions(lock_file: Path, platform: Platform) -> LockExclusions 
     return LockExclusions(names, dict(locked))
 
 
-def _locked_version_satisfies(versions: set[str], required: Spec) -> bool:
+def _matching_locked_versions(versions: set[str], required: Spec) -> set[str]:
     pin = required.pin or ""
     if required.which == "pip":
         pin, _ = split_pip_marker(pin)
-    if not pin:
-        return True
+    if not versions or not pin:
+        return versions
 
     tokens = [token.strip() for token in pin.split(",")]
     if required.which == "conda":
         # Only compare within the subset where Conda and PEP 440 agree.
         if not all(_CONDA_NUMERIC_PIN.fullmatch(token) for token in tokens):
-            return False
+            return set()
         versions = {v for v in versions if _CONDA_NUMERIC_VERSION.fullmatch(v)}
     else:
         tokens = [
@@ -150,11 +151,45 @@ def _locked_version_satisfies(versions: set[str], required: Spec) -> bool:
     try:
         specifiers = SpecifierSet(",".join(tokens))
     except InvalidSpecifier:
-        return False
+        return set()
+    matched: set[str] = set()
     for version in versions:
         with suppress(InvalidVersion):
             if specifiers.contains(Version(version), prereleases=True):
-                return True
+                matched.add(version)
+    return matched
+
+
+def _spec_key(spec: Spec) -> tuple[CondaPip, str]:
+    return spec.which, dependency_name_key(spec.name, spec.which)
+
+
+def _applicable_alternative(spec: Spec | None, platform: Platform) -> Spec | None:
+    if spec is not None and platform in (spec.platforms() or [platform]):
+        return spec
+    return None
+
+
+def _locked_alternative_satisfies(
+    candidate: MergedSourceCandidate,
+    platform: Platform,
+    locked: dict[tuple[CondaPip, str], set[str]],
+) -> bool:
+    declarations = [
+        (req.spec, _applicable_alternative(req.alternative, platform))
+        for req in candidate.requirements
+    ]
+    for key in {_spec_key(alt) for _, alt in declarations if alt is not None}:
+        versions = locked.get(key, set())
+        # The same locked version must satisfy every declaration. Use each
+        # declaration's pin for this alternative, or its source pin if absent.
+        for spec, alt in declarations:
+            required = alt if alt is not None and _spec_key(alt) == key else spec
+            versions = _matching_locked_versions(versions, required)
+            if not versions:
+                break
+        if versions:
+            return True
     return False
 
 
@@ -170,12 +205,6 @@ def plan_lock_repair(
     if exclusions is None or not exclusions.skipped or (skip_pip and skip_conda):
         return [], []
 
-    def is_locked(spec: Spec) -> bool:
-        versions = exclusions.locked.get(
-            (spec.which, dependency_name_key(spec.name, spec.which)),
-        )
-        return bool(versions and _locked_version_satisfies(versions, spec))
-
     allowlist = dependency_name_keys(exclusions.skipped)
     pip_specs = []
     conda_names = []
@@ -184,14 +213,10 @@ def plan_lock_repair(
         spec = candidate.spec
         if (spec.which, candidate.normalized_name) not in allowlist:
             continue
+        versions = exclusions.locked.get(_spec_key(spec), set())
         if not any(req.extras for req in candidate.requirements) and (
-            is_locked(spec)
-            or any(
-                (alt := req.alternative) is not None
-                and platform in (alt.platforms() or [platform])
-                and is_locked(alt)
-                for req in candidate.requirements
-            )
+            _matching_locked_versions(versions, spec)
+            or _locked_alternative_satisfies(candidate, platform, exclusions.locked)
         ):
             continue
         if spec.which == "pip" and not skip_pip:
@@ -379,8 +404,8 @@ def _conda_lock_global(
         requested_platforms=platforms,
         declared_platforms=requirements.platforms,
         selector_platforms=collect_selector_platforms(
-            requirements.dependency_entries,
-            *requirements.optional_dependency_entries.values(),
+            requirements.requirements,
+            requirements.optional_dependencies,
         ),
     )
     plan = _plan_lock(requirements, platforms, dependency_name_keys(skip_dependencies))
@@ -397,7 +422,7 @@ def _conda_lock_global(
     else:
         conda = cast("CommentedSeq", env_spec.conda)
         if all(index in conda.ca.items for index in range(len(conda))):
-            # conda-lock ignores empty mappings. Keep a list after selector filtering.
+            # Avoid null dependencies after selector filtering (conda-lock 3.0.4/4.1.0).
             conda.append({})
     conda_lock_output = directory / lockfile
     yaml = YAML(typ="rt")
@@ -633,6 +658,37 @@ def _handle_missing_keys(
         print(f"❌ Missing keys {missing_keys}")
 
 
+def _untouched_lock_root(
+    candidate: MergedSourceCandidate,
+    platform: Platform,
+    lock_spec: LockSpec,
+) -> Spec:
+    """Prefer the current winner, falling back to the locked alternative."""
+
+    def is_present(spec: Spec) -> bool:
+        return (
+            _find_lock_key(
+                name=spec.name,
+                which=spec.which,
+                platform=platform,
+                packages=lock_spec.packages,
+            )
+            is not None
+        )
+
+    if is_present(candidate.spec):
+        return candidate.spec
+    return next(
+        (
+            alt
+            for req in candidate.requirements
+            if (alt := _applicable_alternative(req.alternative, platform)) is not None
+            and is_present(alt)
+        ),
+        candidate.spec,
+    )
+
+
 def _conda_lock_subpackage(
     *,
     file: Path,
@@ -642,7 +698,7 @@ def _conda_lock_subpackage(
     skip_keys: dict[str, _SkipKeys] | None = None,
     ignore_pins: list[str] | None = None,
     overwrite_pins: list[str] | None = None,
-    pin_platforms: list[Platform] | None = None,
+    refreshed_platforms: list[Platform] | None = None,
 ) -> Path:
     platforms: list[Platform] = global_metadata["platforms"]
     requirements = parse_requirements(
@@ -650,13 +706,7 @@ def _conda_lock_subpackage(
         ignore_pins=ignore_pins,
         overwrite_pins=overwrite_pins,
     )
-    untouched = set(platforms).difference(pin_platforms or platforms)
-    # Current overrides only shaped the solve on the refreshed platforms.
-    original = (
-        parse_requirements(file)
-        if untouched and (ignore_pins or overwrite_pins)
-        else requirements
-    )
+    untouched = set(platforms).difference(refreshed_platforms or platforms)
     skip_keys = skip_keys or {}
     skipped: dict[str, set[str]] = {}
     locked: list[dict[str, Any]] = []
@@ -672,8 +722,7 @@ def _conda_lock_subpackage(
     )
 
     for target in platforms:
-        source = original if target in untouched else requirements
-        plan = _plan_lock(source, [target], skip_keys.get(target, {}))
+        plan = _plan_lock(requirements, [target], skip_keys.get(target, {}))
         skipped.update(plan.skipped)
         if plan.pip_platforms:
             if ("conda", target, "pip") not in lock_spec.packages:
@@ -685,9 +734,14 @@ def _conda_lock_subpackage(
             add_pkg(name="pip", which="conda", platform=target)
         selected = select_conda_like_requirements(plan.entries, [target])
         for candidate in selected.get(target, []):
-            if candidate.spec.name.startswith("__"):  # pragma: no cover
+            spec = (
+                _untouched_lock_root(candidate, target, lock_spec)
+                if target in untouched
+                else candidate.spec
+            )
+            if spec.name.startswith("__"):  # pragma: no cover
                 continue
-            add_pkg(name=candidate.spec.name, which=candidate.source, platform=target)
+            add_pkg(name=spec.name, which=spec.which, platform=target)
     _handle_missing_keys(
         lock_spec=lock_spec,
         locked_keys=locked_keys,
@@ -789,7 +843,7 @@ def _conda_lock_subpackages(
     *,
     ignore_pins: list[str] | None = None,
     overwrite_pins: list[str] | None = None,
-    pin_platforms: list[Platform] | None = None,
+    refreshed_platforms: list[Platform] | None = None,
 ) -> list[Path]:
     conda_lock_file = Path(conda_lock_file)
     with YAML(typ="rt") as yaml, conda_lock_file.open() as fp:
@@ -819,7 +873,7 @@ def _conda_lock_subpackages(
             skip_keys=skip_keys,
             ignore_pins=ignore_pins,
             overwrite_pins=overwrite_pins,
-            pin_platforms=pin_platforms,
+            refreshed_platforms=refreshed_platforms,
         )
         print(f"📝 Generated lock file for `{file}`: `{sublock_file}`")
         lock_files.append(sublock_file)
@@ -859,7 +913,7 @@ def conda_lock_command(
         if verbose:
             print(f"📝 Extra flags for `conda-lock lock`: {extra_flags}")
 
-    conda_lock_output, pin_platforms = _conda_lock_global(
+    conda_lock_output, refreshed_platforms = _conda_lock_global(
         depth=depth,
         directory=directory,
         files=files,
@@ -880,7 +934,7 @@ def conda_lock_command(
         conda_lock_file=conda_lock_output,
         ignore_pins=ignore_pins,
         overwrite_pins=overwrite_pins,
-        pin_platforms=pin_platforms,
+        refreshed_platforms=refreshed_platforms,
     )
     mismatches = _check_consistent_lock_files(
         global_lock_file=conda_lock_output,

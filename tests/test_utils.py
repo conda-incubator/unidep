@@ -10,7 +10,6 @@ from unittest.mock import patch
 import pytest
 from packaging.requirements import Requirement
 
-from unidep._dependencies_parsing import parse_requirements
 from unidep.platform_definitions import Platform, Selector, Spec
 from unidep.utils import (
     PathWithExtras,
@@ -171,16 +170,19 @@ def test_detect_platform() -> None:
         identify_current_platform()
 
 
-def test_collect_selector_platforms_with_optional_dependencies(tmp_path: Path) -> None:
-    req = tmp_path / "requirements.yaml"
-    req.write_text(
-        "dependencies:\n  - numpy\n  - conda: numpy >=1.20  # [linux64]\n"
-        "optional_dependencies:\n  dev:\n    - pip: pyobjc  # [osx]\n    - pip: pytest  # [win]\n",
-    )
-    requirements = parse_requirements(req, extras="*")
+def test_collect_selector_platforms_with_spec_dictionaries() -> None:
+    requirements = {
+        "numpy": [Spec("numpy", "pip"), Spec("numpy", "conda", selector="linux64")],
+    }
+    optional = {
+        "dev": {
+            "pyobjc": [Spec("pyobjc", "pip", selector="osx")],
+            "pytest": [Spec("pytest", "pip", selector="win")],
+        },
+    }
     assert collect_selector_platforms(
-        requirements.dependency_entries,
-        *requirements.optional_dependency_entries.values(),
+        requirements=requirements,
+        optional_dependencies=optional,
     ) == [
         "linux-64",
         "osx-64",
