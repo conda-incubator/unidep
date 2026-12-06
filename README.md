@@ -56,6 +56,7 @@ Try it now and streamline your development process!
   - [Custom Pip Index URLs](#custom-pip-index-urls)
     - [How It Works](#how-it-works-1)
     - [Example Usage](#example-usage)
+    - [Resolve credentials at install time](#resolve-credentials-at-install-time)
     - [Generated Output](#generated-output)
   - [`[project.dependencies]` in `pyproject.toml` handling](#projectdependencies-in-pyprojecttoml-handling)
 - [:jigsaw: Build System Integration](#jigsaw-build-system-integration)
