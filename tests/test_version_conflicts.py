@@ -192,3 +192,36 @@ def test_extract_version_operator_strips_whitespace() -> None:
     assert extract_version_operator("  >=1.0  ") == ">="
     assert extract_version_operator("  <2.0") == "<"
     assert extract_version_operator("  1.0  ") == ""
+
+
+@pytest.mark.parametrize(
+    "pinnings",
+    [
+        ["=1.26", ">=2"],
+        ["=1.26", ">=1.27"],
+        ["=1.26", ">=1.27rc1"],
+        ["=1.26", "<1.25"],
+        ["=1.26", ">=1.26.3", "<=1.26.3", "!=1.26.3"],
+    ],
+)
+def test_conda_prefix_intersection_rejects_unsatisfiable_constraints(
+    pinnings: list[str],
+) -> None:
+    for ordered in (pinnings, pinnings[::-1]):
+        with pytest.raises(
+            VersionConflictError,
+            match="Contradictory version pinnings",
+        ):
+            combine_version_pinnings(ordered, which="conda")
+
+
+def test_conda_prefix_intersection_keeps_matching_prereleases() -> None:
+    assert combine_version_pinnings(["=1.26", "<1.26"], which="conda") == "=1.26,<1.26"
+
+
+def test_conda_prefix_intersection_rejects_non_numeric_prefix_with_bounds() -> None:
+    with pytest.raises(
+        VersionConflictError,
+        match="Cannot safely combine Conda prefix",
+    ):
+        combine_version_pinnings(["=1.26rc1", ">=2"], which="conda")

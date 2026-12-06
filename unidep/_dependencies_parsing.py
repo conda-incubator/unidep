@@ -182,6 +182,11 @@ class Requirements(NamedTuple):
     pip: list[str]  # actually a CommentedSeq[str]
 
 
+class _LocalDependencyScope(NamedTuple):
+    dependencies: list[LocalDependency]
+    overrides: dict[Path, LocalDependency]
+
+
 class _LoadedRequirementData(NamedTuple):
     data: dict[str, Any]
     path: Path
@@ -435,7 +440,7 @@ def _update_data_structures(
     local_dependency_overrides: dict[Path, LocalDependency],
     local_dependency_chain: tuple[Path, ...] = (),
     include_local_dependencies: bool = True,
-    include_root_optional_paths: bool = True,
+    root_local_scopes: dict[str | None, _LocalDependencyScope] | None = None,
     verbose: bool = False,
 ) -> None:
     path = path_with_extras.path
@@ -483,11 +488,17 @@ def _update_data_structures(
             if group is None
             else local_dependency_overrides.copy()
         )
-        for effective_local_dep in _effective_local_dependencies(
+        effective = _effective_local_dependencies(
             local_deps,
             base_dir=path.parent,
             overrides=overrides,
-        ):
+        )
+        if root_local_scopes is not None:
+            root_local_scopes[group] = _LocalDependencyScope(
+                effective,
+                overrides.copy(),
+            )
+        for effective_local_dep in effective:
             if effective_local_dep.use == "pypi":
                 assert effective_local_dep.pypi is not None
                 pypi_dependencies.setdefault(group, []).append(
@@ -496,7 +507,7 @@ def _update_data_structures(
             elif (
                 effective_local_dep.use == "local"
                 and include_local_dependencies
-                and (group is None or include_root_optional_paths)
+                and (group is None or root_local_scopes is None)
             ):
                 _add_local_dependencies(
                     local_dependency=effective_local_dep.local,
@@ -629,7 +640,8 @@ def parse_requirements(
     verbose: bool = False,
     extras: list[list[str]] | Literal["*"] | None = None,
     include_local_dependencies: bool = True,
-    include_root_optional_paths: bool = True,
+    _root_local_scopes: dict[str | None, _LocalDependencyScope] | None = None,
+    _inherited_local_overrides: dict[Path, LocalDependency] | None = None,
 ) -> ParsedRequirements:
     """Parse a list of `requirements.yaml` or `pyproject.toml` files.
 
@@ -655,9 +667,11 @@ def parse_requirements(
         the result. When False, local dependencies with `use: pypi` are still
         translated to pip dependencies, but `use: local` entries are not
         traversed.
-    include_root_optional_paths
-        Whether to traverse paths listed in top-level optional groups. Build
-        metadata resolves these paths as direct requirements in their own groups.
+    _root_local_scopes
+        Internal build metadata collector for a single root. Record its resolved
+        local choices instead of traversing paths in its optional groups.
+    _inherited_local_overrides
+        Internal override scope inherited when parsing an optional include.
 
     """
     paths_with_extras = _to_path_with_extras(paths, extras)  # type: ignore[arg-type]
@@ -667,7 +681,7 @@ def parse_requirements(
 
     loaded_data: list[_LoadedRequirementData] = []
     seen: dict[Path, set[str]] = {}
-    local_dependency_overrides: dict[Path, LocalDependency] = {}
+    local_dependency_overrides = dict(_inherited_local_overrides or {})
     yaml = YAML(typ="rt")  # Might be unused if all are TOML files
     for path_with_extras in paths_with_extras:
         _update_data_structures(
@@ -679,7 +693,7 @@ def parse_requirements(
             is_nested=False,
             local_dependency_overrides=local_dependency_overrides,
             include_local_dependencies=include_local_dependencies,
-            include_root_optional_paths=include_root_optional_paths,
+            root_local_scopes=_root_local_scopes,
         )
 
     # Parse the requirements from loaded data

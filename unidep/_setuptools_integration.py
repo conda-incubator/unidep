@@ -10,16 +10,11 @@ import os
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, NamedTuple
 
-from ruamel.yaml import YAML
-
 from unidep._dependencies_parsing import (
     DependencyEntry,
     _add_dependencies,
-    _load,
-    _optional_local_dependencies,
     _parse_overwrite_pins,
     _try_parse_local_dependency_requirement_file,
-    get_local_dependencies,
     parse_requirements,
 )
 from unidep._dependency_selection import (
@@ -40,6 +35,7 @@ if TYPE_CHECKING:
 
     from setuptools import Distribution
 
+    from unidep._dependencies_parsing import _LocalDependencyScope
     from unidep.platform_definitions import Platform, Spec
     from unidep.utils import LocalDependency
 
@@ -168,6 +164,7 @@ def get_python_dependencies(
             raise
         return Dependencies(dependencies=[], extras={})
 
+    local_scopes: dict[str | None, _LocalDependencyScope] = {}
     requirements = parse_requirements(
         p.path,
         ignore_pins=ignore_pins,
@@ -176,21 +173,16 @@ def get_python_dependencies(
         verbose=verbose,
         extras="*",
         include_local_dependencies=include_local_dependencies,
-        include_root_optional_paths=False,
+        _root_local_scopes=local_scopes,
     )
     if not platforms:
         platforms = list(requirements.platforms)
-    data = _load(p.path, YAML(typ="rt"))
     overwrite = _parse_overwrite_pins(overwrite_pins or [])
 
-    def _export(
-        entries: list[DependencyEntry],
-        local_dependencies: list[LocalDependency],
-        *,
-        group: str | None = None,
-    ) -> list[str]:
+    def _export(entries: list[DependencyEntry], group: str | None) -> list[str]:
+        scope = local_scopes[group]
         direct, fallbacks, includes = _build_local_requirements(
-            local_dependencies,
+            scope.dependencies,
             p.path.parent,
             include_local_dependencies=include_local_dependencies,
             resolve_includes=group is not None,
@@ -204,6 +196,7 @@ def get_python_dependencies(
                 overwrite_pins=overwrite_pins,
                 skip_dependencies=skip_dependencies,
                 verbose=verbose,
+                _inherited_local_overrides=scope.overrides,
             )
             entries.extend(included.dependency_entries)
             for optional_entries in included.optional_dependency_entries.values():
@@ -228,15 +221,12 @@ def get_python_dependencies(
             for dep in filter_python_dependencies(entries, group_platforms)
         ] + direct
 
-    dependencies = _export(
-        requirements.dependency_entries,
-        get_local_dependencies(data),
-    )
-    extras = {}
-    for section, deps in data.get("optional_dependencies", {}).items():
-        local_dependencies = _optional_local_dependencies(deps)
-        entries = requirements.optional_dependency_entries.get(section, [])
-        extras[section] = _export(entries, local_dependencies, group=section)
+    dependencies = _export(requirements.dependency_entries, None)
+    extras = {
+        group: _export(requirements.optional_dependency_entries.get(group, []), group)
+        for group in local_scopes
+        if group is not None
+    }
 
     return Dependencies(dependencies=dependencies, extras=extras)
 

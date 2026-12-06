@@ -2894,3 +2894,28 @@ def test_sel_rejects_conda_dependency_covering_only_one_active_linux_arch(
     )
     assert env_spec.conda == ["foo"]
     assert "[linux64]" in env_spec.conda.ca.items[0][0].value  # type: ignore[attr-defined]
+
+
+def test_sel_rejects_incompatible_conda_prefix_and_range_across_linux_arches(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "requirements.yaml"
+    path.write_text(
+        "platforms: [linux-64, linux-aarch64]\n"
+        "dependencies: ['numpy =1.26:linux64', 'numpy >=2:aarch64']\n",
+    )
+    parsed = parse_requirements(path)
+    with pytest.raises(ValueError, match=r"sel\(\.\.\.\).*linux.*selector='comment'"):
+        create_conda_env_specification(
+            parsed.dependency_entries,
+            [],
+            parsed.platforms,
+            selector="sel",
+        )
+    env_spec = create_conda_env_specification(
+        parsed.dependency_entries,
+        [],
+        parsed.platforms,
+        selector="comment",
+    )
+    assert set(env_spec.conda) == {"numpy =1.26", "numpy >=2"}

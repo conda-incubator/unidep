@@ -302,3 +302,55 @@ def test_optional_requirements_file_contributes_to_its_own_extra(
     deps = get_python_dependencies(root, include_local_dependencies=True)
     assert deps.dependencies == ["numpy"]
     assert deps.extras == {"dev": ["pytest", "ruff"]}
+
+
+@pytest.mark.parametrize(
+    ("override", "expected"),
+    [("use: skip", []), ("use: pypi, pypi: helper>=2", ["helper >=2"])],
+)
+def test_optional_local_path_respects_root_override(
+    tmp_path: Path,
+    override: str,
+    expected: list[str],
+) -> None:
+    helper = tmp_path / "helper"
+    helper.mkdir()
+    (helper / "setup.py").write_text(
+        "from setuptools import setup\nsetup(name='helper')\n",
+    )
+    (helper / "requirements.yaml").write_text("dependencies: [helper-dep]\n")
+    root = tmp_path / "requirements.yaml"
+    root.write_text(
+        f"local_dependencies: [{{local: ./helper, {override}}}]\n"
+        "optional_dependencies: {dev: [./helper]}\n",
+    )
+    deps = get_python_dependencies(root, include_local_dependencies=True)
+    assert deps.dependencies == expected
+    assert deps.extras == {"dev": expected}
+
+
+@pytest.mark.parametrize(
+    ("override", "expected"),
+    [("use: skip", []), ("use: pypi, pypi: helper>=2", ["helper >=2"])],
+)
+def test_optional_requirements_include_inherits_root_override(
+    tmp_path: Path,
+    override: str,
+    expected: list[str],
+) -> None:
+    for name in ("helper", "shared"):
+        (tmp_path / name).mkdir()
+    (tmp_path / "helper" / "requirements.yaml").write_text(
+        "dependencies: [helper-dep]\n",
+    )
+    (tmp_path / "shared" / "requirements.yaml").write_text(
+        "dependencies: [pytest]\nlocal_dependencies: [../helper]\n",
+    )
+    root = tmp_path / "requirements.yaml"
+    root.write_text(
+        f"local_dependencies: [{{local: ./helper, {override}}}]\n"
+        "optional_dependencies: {dev: [./shared/requirements.yaml]}\n",
+    )
+    deps = get_python_dependencies(root, include_local_dependencies=True)
+    assert deps.dependencies == expected
+    assert deps.extras == {"dev": [*expected, "pytest"]}
