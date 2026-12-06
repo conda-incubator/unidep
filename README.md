@@ -207,8 +207,8 @@ optional_dependencies:
 platforms:  # (Optional) specify platforms that are supported (used in conda-lock)
   - linux-64
   - osx-arm64
-pip_indices:  # (Optional) additional pip index URLs for private packages
-  - https://pypi.org/simple/  # Main PyPI index (automatically included if not specified)
+pip_indices:  # (Optional) pip index URLs for private packages
+  - https://pypi.org/simple/  # Use PyPI as the primary index
   - https://private.example.com/simple/  # Private index
   - https://${PIP_USER}:${PIP_PASSWORD}@private.example.com/simple/  # Authenticated index with env vars
 ```
@@ -247,8 +247,8 @@ platforms = [ # (Optional) specify platforms that are supported (used in conda-l
     "linux-64",
     "osx-arm64"
 ]
-pip_indices = [ # (Optional) additional pip index URLs for private packages
-    "https://pypi.org/simple/",  # Main PyPI index (automatically included if not specified)
+pip_indices = [ # (Optional) pip index URLs for private packages
+    "https://pypi.org/simple/",  # Use PyPI as the primary index
     "https://private.example.com/simple/",  # Private index
     "https://${PIP_USER}:${PIP_PASSWORD}@private.example.com/simple/"  # Authenticated index with env vars
 ]
@@ -273,7 +273,7 @@ See [Build System Integration](#jigsaw-build-system-integration) for more inform
 - Use `local_dependencies:` to include other `requirements.yaml` or `pyproject.toml` files and merge them into one. Also allows projects that are not managed by `unidep` to be included, but be aware that this skips their dependencies! Can specify PyPI alternatives for monorepo setups (see [PyPI Alternatives for Local Dependencies](#pypi-alternatives-for-local-dependencies)).
 - Use `optional_dependencies:` to specify optional dependencies. Can be installed like `unidep install ".[test]"` or `pip install ".[test]"`.
 - Use `platforms:` to specify the platforms that are supported. If omitted, all platforms are assumed to be supported.
-- Use `pip_indices:` to specify additional pip index URLs for installing packages from private or alternative package repositories (see [Custom Pip Index URLs](#custom-pip-index-urls) below).
+- Use `pip_indices:` to specify pip index URLs for installing packages from private or alternative package repositories (see [Custom Pip Index URLs](#custom-pip-index-urls) below).
 - Use `requires_unidep:` to fail early when a file needs a newer `unidep` parser.
 
 > *We use the YAML notation here, but the same information can be specified in `pyproject.toml` as well.*
@@ -393,7 +393,7 @@ It is also used for creating environment and lock files that are portable across
 
 ### Custom Pip Index URLs
 
-The `pip_indices` field allows you to specify additional pip index URLs for installing packages from private or alternative package repositories. It may be given as a single string or a list of strings. This is particularly useful for:
+The `pip_indices` field allows you to specify pip index URLs for installing packages from private or alternative package repositories. It may be given as a single string or a list of strings. This is particularly useful for:
 
 - **Private packages**: Access internal packages hosted on private PyPI servers
 - **Alternative Package Repositories**: Use mirrors or alternative package sources
@@ -401,13 +401,14 @@ The `pip_indices` field allows you to specify additional pip index URLs for inst
 
 #### How It Works
 
-When `pip_indices` is specified:
+When `pip_indices` is specified for `unidep install` (using pip or uv):
 
-1. **First index is primary**: The first URL in the list is used as `--index-url` (primary index)
-2. **Additional indices are extra**: Subsequent URLs are passed as `--extra-index-url` flags
+1. **First index replaces the default**: UniDep passes the first URL as `--index-url`. List `https://pypi.org/simple/` explicitly if you still want PyPI available.
+2. **Subsequent indices are extra**: UniDep passes each remaining URL as `--extra-index-url`.
 3. **Environment variable validation**: Variables like `${PRIVATE_REPO_TOKEN}` are validated before invoking installers. Installer command arguments receive expanded values; generated environment files preserve the `${VAR}` placeholders so secrets are not written to disk.
 4. **Automatic deduplication**: Duplicate URLs are automatically removed while preserving order
-5. **Integration with all tools**: Works with `unidep install`, `pip install`, and when using `uv` as the installer
+
+`pip` considers candidates from all configured indices together, without index priority. `uv` defaults to `first-index`: it checks `--extra-index-url` entries before `--index-url` and considers candidates only from the first index that contains the package. Set `UV_INDEX_STRATEGY` if you need different behavior.
 
 When using the `uv` backend directly, prefer `pip_indices` so UniDep can pass explicit index flags. If you configure indexes only with environment variables, use uv's `UV_INDEX_URL` and `UV_EXTRA_INDEX_URL`; `PIP_INDEX_URL` and `PIP_EXTRA_INDEX_URL` are pip-oriented and may not configure uv in the way you expect.
 
@@ -416,7 +417,7 @@ When using the `uv` backend directly, prefer `pip_indices` so UniDep can pass ex
 ```yaml
 # requirements.yaml
 pip_indices:
-  - https://pypi.org/simple/  # Primary index (optional, used by default)
+  - https://pypi.org/simple/  # Use PyPI as the primary index
   - https://test.pypi.org/simple/  # Test PyPI for pre-release packages
   - https://token:${PRIVATE_REPO_TOKEN}@private.example.com/simple/  # Private index
 ```
@@ -425,14 +426,14 @@ pip_indices:
 # pyproject.toml
 [tool.unidep]
 pip_indices = [
-    "https://download.pytorch.org/whl/cpu",  # PyTorch CPU-only builds
-    "https://token:${PRIVATE_REPO_TOKEN}@private.example.com/simple/"  # Private index
+    "https://pypi.org/simple/",  # Primary index; uv uses it as a fallback
+    "https://download.pytorch.org/whl/cpu",  # Extra index; uv checks it first
 ]
 ```
 
 #### Generated Output
 
-When generating `environment.yaml` files, `pip_indices` are included as `pip-repositories`:
+`unidep merge` and `unidep conda-lock` instead write `pip_indices` as `pip-repositories` in their environment YAML. This does not disable PyPI for `conda-lock`: it defaults to `allow-pypi-requests: true`, so PyPI stays enabled unless you configure `conda-lock` otherwise.
 
 ```yaml
 # Generated environment.yaml
@@ -1391,12 +1392,9 @@ usage: unidep pip [-h] [-f FILE] [-v]
                   [--separator SEPARATOR]
 
 Get the pip requirements for the current platform only. Example usage: `unidep
-pip --file folder1 --file folder2/requirements.yaml --separator ' ' --platform
-linux-64` to extract all the pip dependencies specific to the linux-64
-platform. Note that the `--file` argument can be used multiple times to
-specify multiple `requirements.yaml` or `pyproject.toml` files and that --file
-can also be a folder that contains a `requirements.yaml` or `pyproject.toml`
-file.
+pip --file folder1 --separator ' ' --platform linux-64` to extract pip
+dependencies specific to the linux-64 platform. `--file` can be a file or a
+folder that contains a `requirements.yaml` or `pyproject.toml` file.
 
 options:
   -h, --help            show this help message and exit
@@ -1452,12 +1450,10 @@ usage: unidep conda [-h] [-f FILE] [-v]
                     [--separator SEPARATOR]
 
 Get the conda requirements for the current platform only. Example usage:
-`unidep conda --file folder1 --file folder2/requirements.yaml --separator ' '
---platform linux-64` to extract all the conda dependencies specific to the
-linux-64 platform. Note that the `--file` argument can be used multiple times
-to specify multiple `requirements.yaml` or `pyproject.toml` files and that
---file can also be a folder that contains a `requirements.yaml` or
-`pyproject.toml` file.
+`unidep conda --file folder1 --separator ' ' --platform linux-64` to extract
+conda dependencies specific to the linux-64 platform. `--file` can be a file
+or a folder that contains a `requirements.yaml` or `pyproject.toml` file.
+Repeat `--file` for multiple files or `--platform` for multiple platforms.
 
 options:
   -h, --help            show this help message and exit

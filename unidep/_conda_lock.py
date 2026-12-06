@@ -119,6 +119,7 @@ def _conda_lock_global(
         overwrite_pins=overwrite_pins,
         skip_dependencies=skip_dependencies,
         verbose=verbose,
+        validate_pip_indices=True,
     )
     _run_conda_lock(
         tmp_env,
@@ -541,8 +542,13 @@ def conda_lock_command(
     lockfile: str = "conda-lock.yml",
 ) -> None:
     """Generate a conda-lock file a collection of `requirements.yaml` and/or `pyproject.toml` files."""  # noqa: E501
+    if extra_flags and extra_flags[0] != "--":
+        print(
+            "❌ Separate extra flags with `--` for `unidep conda-lock`.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     if extra_flags:
-        assert extra_flags[0] == "--"
         extra_flags = extra_flags[1:]
         if verbose:
             print(f"📝 Extra flags for `conda-lock lock`: {extra_flags}")
