@@ -5,30 +5,321 @@ This module provides the `unidep conda-lock` CLI command, used in `unidep._cli`.
 
 from __future__ import annotations
 
+import json
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import urllib.request
 from collections import defaultdict
+from contextlib import suppress
 from functools import partial
+from itertools import chain
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
-from packaging.utils import canonicalize_name
+from packaging.specifiers import InvalidSpecifier, SpecifierSet
+from packaging.version import InvalidVersion, Version
 from ruamel.yaml import YAML
 
-from unidep._dependencies_parsing import find_requirements_files, parse_requirements
-from unidep._dependency_selection import (
-    collapse_selected_universals,
-    select_conda_like_requirements,
+from unidep._conda_env import (
+    create_conda_env_specification,
+    write_conda_environment_file,
 )
-from unidep.utils import add_comment_to_file, remove_top_comments, warn
+from unidep._dependencies_parsing import (
+    DependencyEntry,
+    DependencyOrigin,
+    find_requirements_files,
+    parse_requirements,
+)
+from unidep._dependency_selection import select_conda_like_requirements
+from unidep._pip_indices import _validate_pip_indices_env_vars
+from unidep.platform_definitions import PLATFORM_SELECTOR_MAP, Spec
+from unidep.utils import (
+    add_comment_to_file,
+    collect_selector_platforms,
+    dependency_name_key,
+    dependency_name_keys,
+    format_pip_requirement,
+    remove_top_comments,
+    resolve_platforms,
+    split_pip_marker,
+    warn,
+)
 
 if TYPE_CHECKING:
     from typing import Literal
 
+    from ruamel.yaml.comments import CommentedSeq
+
+    from unidep._dependencies_parsing import ParsedRequirements
+    from unidep._dependency_selection import MergedSourceCandidate
     from unidep.platform_definitions import CondaPip, Platform
+
+    _SkipKeys = dict[tuple[CondaPip, str], set[str]]
+
+_SKIPPED_KEY = "unidep.skipped_dependencies"
+_CONDA_NUMERIC_VERSION = re.compile(r"[0-9]+(?:\.[0-9]+)*")
+_CONDA_NUMERIC_PIN = re.compile(rf"(?:==|!=|[<>]=?)\s*{_CONDA_NUMERIC_VERSION.pattern}")
+
+
+class PartialLockError(ValueError):
+    """A partial lock cannot be generated or installed as requested."""
+
+
+class LockExclusions(NamedTuple):
+    """Names eligible for repair and packages already supplied by the lock."""
+
+    skipped: list[str]
+    locked: dict[tuple[CondaPip, str], set[str]]
+
+
+def _read_skipped_by_platform(
+    metadata: dict[str, Any],
+    lock_file: Path,
+) -> dict[str, list[str]]:
+    custom = metadata.get("custom_metadata") or {}
+    if _SKIPPED_KEY not in custom:
+        return {}
+    raw = custom[_SKIPPED_KEY]
+    try:
+        skipped = json.loads(raw) if isinstance(raw, str) else None
+    except ValueError:
+        skipped = None
+    if not isinstance(skipped, dict) or not all(
+        isinstance(platform, str)
+        and isinstance(names, list)
+        and all(isinstance(name, str) and name.strip() for name in names)
+        for platform, names in skipped.items()
+    ):
+        msg = (
+            f"Invalid metadata.custom_metadata[{_SKIPPED_KEY!r}] in `{lock_file}`: "
+            "expected a JSON object mapping platforms to lists of non-empty "
+            "package names. Regenerate the lock."
+        )
+        raise PartialLockError(msg)
+    return skipped
+
+
+def read_lock_exclusions(lock_file: Path, platform: Platform) -> LockExclusions | None:
+    """Read the target platform's partial-lock metadata, if present."""
+    with lock_file.open() as fp:
+        first = next(
+            (line for line in map(str.strip, fp) if line and not line.startswith("#")),
+            "",
+        )
+        if first == "@EXPLICIT":
+            return None
+        fp.seek(0)
+        data = YAML(typ="safe").load(fp) or {}
+    names = _read_skipped_by_platform(data.get("metadata") or {}, lock_file).get(
+        platform,
+    )
+    if not names:
+        return None
+    locked: dict[tuple[CondaPip, str], set[str]] = defaultdict(set)
+    for pkg in data["package"]:
+        if pkg["platform"] == platform:
+            manager = pkg["manager"]
+            locked[manager, dependency_name_key(pkg["name"], manager)].add(
+                str(pkg["version"]),
+            )
+    return LockExclusions(names, dict(locked))
+
+
+def _matching_locked_versions(versions: set[str], required: Spec) -> set[str]:
+    pin = required.pin or ""
+    if required.which == "pip":
+        pin, _ = split_pip_marker(pin)
+    if not versions or not pin:
+        return versions
+
+    tokens = [token.strip() for token in pin.split(",")]
+    if required.which == "conda":
+        # Only compare within the subset where Conda and PEP 440 agree.
+        if not all(_CONDA_NUMERIC_PIN.fullmatch(token) for token in tokens):
+            return set()
+        versions = {v for v in versions if _CONDA_NUMERIC_VERSION.fullmatch(v)}
+    else:
+        tokens = [
+            f"={token}"
+            if token.startswith("=") and not token.startswith("==")
+            else token
+            for token in tokens
+        ]
+    try:
+        specifiers = SpecifierSet(",".join(tokens))
+    except InvalidSpecifier:
+        return set()
+    matched: set[str] = set()
+    for version in versions:
+        with suppress(InvalidVersion):
+            if specifiers.contains(Version(version), prereleases=True):
+                matched.add(version)
+    return matched
+
+
+def _spec_key(spec: Spec) -> tuple[CondaPip, str]:
+    return spec.which, dependency_name_key(spec.name, spec.which)
+
+
+def _applicable_alternative(spec: Spec | None, platform: Platform) -> Spec | None:
+    if spec is not None and platform in (spec.platforms() or [platform]):
+        return spec
+    return None
+
+
+def _locked_alternative_satisfies(
+    candidate: MergedSourceCandidate,
+    platform: Platform,
+    locked: dict[tuple[CondaPip, str], set[str]],
+) -> bool:
+    declarations = [
+        (req.spec, _applicable_alternative(req.alternative, platform))
+        for req in candidate.requirements
+    ]
+    for key in {_spec_key(alt) for _, alt in declarations if alt is not None}:
+        versions = locked.get(key, set())
+        # The same locked version must satisfy every declaration. Use each
+        # declaration's pin for this alternative, or its source pin if absent.
+        for spec, alt in declarations:
+            required = alt if alt is not None and _spec_key(alt) == key else spec
+            versions = _matching_locked_versions(versions, required)
+            if not versions:
+                break
+        if versions:
+            return True
+    return False
+
+
+def plan_lock_repair(
+    entries: list[DependencyEntry],
+    platform: Platform,
+    exclusions: LockExclusions | None,
+    *,
+    skip_pip: bool,
+    skip_conda: bool,
+) -> tuple[list[str], list[str]]:
+    """Plan repairs from active source winners, not from lock metadata alone."""
+    if exclusions is None or not exclusions.skipped or (skip_pip and skip_conda):
+        return [], []
+
+    allowlist = dependency_name_keys(exclusions.skipped)
+    pip_specs = []
+    conda_names = []
+    selected = select_conda_like_requirements(entries, [platform])
+    for candidate in selected.get(platform, []):
+        spec = candidate.spec
+        if (spec.which, candidate.normalized_name) not in allowlist:
+            continue
+        versions = exclusions.locked.get(_spec_key(spec), set())
+        if not any(req.extras for req in candidate.requirements) and (
+            _matching_locked_versions(versions, spec)
+            or _locked_alternative_satisfies(candidate, platform, exclusions.locked)
+        ):
+            continue
+        if spec.which == "pip" and not skip_pip:
+            pip_specs.append(format_pip_requirement(spec.name_with_pin(is_pip=True)))
+        elif spec.which == "conda" and not skip_conda:
+            conda_names.append(spec.name)
+    return pip_specs, conda_names
+
+
+class _LockPlan(NamedTuple):
+    entries: list[DependencyEntry]
+    platforms: list[Platform]
+    skipped: dict[str, set[str]]
+    pip_platforms: set[Platform]
+
+
+def _plan_lock(
+    requirements: ParsedRequirements,
+    platforms: list[Platform],
+    skip_keys: _SkipKeys,
+) -> _LockPlan:
+    """Partition active roots for the given platform scope."""
+    entries = chain(
+        requirements.dependency_entries,
+        *requirements.optional_dependency_entries.values(),
+    )
+    kept = []
+    skipped: dict[str, set[str]] = {target: set() for target in platforms}
+    deferred_pip: set[Platform] = set()
+    for entry in entries:
+        retained = {}
+        for spec in (entry.conda, entry.pip):
+            if spec is None:
+                continue
+            names = skip_keys.get(
+                (spec.which, dependency_name_key(spec.name, spec.which)),
+            )
+            if not names:
+                retained[spec.which] = spec
+                continue
+            for target in set(platforms).intersection(spec.platforms() or platforms):
+                skipped[target].update(names)
+                if spec.which == "pip":
+                    # Install-time pins and skips can change the winning source.
+                    deferred_pip.add(target)
+        if retained:
+            kept.append(
+                entry._replace(conda=retained.get("conda"), pip=retained.get("pip")),
+            )
+    if deferred_pip and ("conda", "pip") in skip_keys:
+        msg = "Cannot skip Conda `pip` when skipped pip dependencies may need repair."
+        raise PartialLockError(msg)
+    return _LockPlan(kept, platforms, skipped, deferred_pip)
+
+
+def _lock_roots(plan: _LockPlan, environment_file: Path) -> list[DependencyEntry]:
+    # Keep declared pip pins and selector precedence intact. If a Pip alternative
+    # wins instead, conda-lock already bootstraps pip for that platform.
+    missing = plan.pip_platforms.difference(
+        target
+        for entry in plan.entries
+        if entry.conda is not None and entry.conda.name == "pip"
+        for target in entry.conda.platforms() or plan.platforms
+    )
+    if not missing:
+        return plan.entries
+    selector = " ".join(PLATFORM_SELECTOR_MAP[p][0] for p in sorted(missing))
+    bootstrap = Spec("pip", "conda", selector=selector)
+    return [
+        *plan.entries,
+        DependencyEntry(
+            "lock-pip",
+            selector,
+            bootstrap,
+            None,
+            DependencyOrigin(environment_file, 0),
+        ),
+    ]
+
+
+def _write_lock_exclusions(
+    metadata: dict[str, Any],
+    names_by_platform: dict[str, set[str]],
+) -> bool:
+    skipped = {
+        platform: sorted(names)
+        for platform, names in names_by_platform.items()
+        if names and platform in metadata["platforms"]
+    }
+    custom = metadata.get("custom_metadata") or {}
+    if skipped:
+        encoded = json.dumps(skipped, sort_keys=True)
+        if custom.get(_SKIPPED_KEY) == encoded:
+            return False
+        custom[_SKIPPED_KEY] = encoded
+        metadata["custom_metadata"] = custom
+    elif _SKIPPED_KEY in custom:
+        del custom[_SKIPPED_KEY]
+        if not custom:
+            del metadata["custom_metadata"]
+    else:
+        return False
+    return True
 
 
 def _run_conda_lock(
@@ -95,40 +386,70 @@ def _conda_lock_global(
     overwrite_pins: list[str],
     extra_flags: list[str],
     lockfile: str,
-) -> Path:
+) -> tuple[Path, list[Platform]]:
     """Generate a conda-lock file for the global dependencies."""
-    from unidep._cli import _merge_command
-
     if files:
         directory = files[0].parent
-
-    tmp_env = directory / "tmp.environment.yaml"
-    conda_lock_output = directory / lockfile
-    _merge_command(
-        depth=depth,
-        directory=directory,
-        files=files,
-        name="myenv",
-        output=tmp_env,
-        stdout=False,
-        selector="comment",
-        platforms=platforms,
-        optional_dependencies=[],
-        all_optional_dependencies=False,
+    found_files = files or find_requirements_files(directory, depth, verbose=verbose)
+    if not found_files:
+        msg = f"No `requirements.yaml` or `pyproject.toml` files found in {directory}"
+        raise PartialLockError(msg)
+    requirements = parse_requirements(
+        *found_files,
         ignore_pins=ignore_pins,
         overwrite_pins=overwrite_pins,
-        skip_dependencies=skip_dependencies,
         verbose=verbose,
-        validate_pip_indices=True,
     )
+    platforms = resolve_platforms(
+        requested_platforms=platforms,
+        declared_platforms=requirements.platforms,
+        selector_platforms=collect_selector_platforms(
+            requirements.requirements,
+            requirements.optional_dependencies,
+        ),
+    )
+    plan = _plan_lock(requirements, platforms, dependency_name_keys(skip_dependencies))
+    tmp_env = directory / "tmp.environment.yaml"
+    env_spec = create_conda_env_specification(
+        _lock_roots(plan, tmp_env),
+        requirements.channels,
+        platforms=plan.platforms,
+        pip_indices=requirements.pip_indices,
+        selector="comment",
+    )
+    if env_spec.pip:
+        _validate_pip_indices_env_vars(env_spec.pip_indices)
+    else:
+        conda = cast("CommentedSeq", env_spec.conda)
+        if all(index in conda.ca.items for index in range(len(conda))):
+            # Avoid null dependencies after selector filtering (conda-lock 3.0.4/4.1.0).
+            conda.append({})
+    conda_lock_output = directory / lockfile
+    yaml = YAML(typ="rt")
+    previous = (
+        yaml.load(conda_lock_output)["metadata"]
+        if check_input_hash and conda_lock_output.is_file()
+        else {}
+    )
+    write_conda_environment_file(env_spec, tmp_env, verbose=verbose)
     _run_conda_lock(
         tmp_env,
         conda_lock_output,
         check_input_hash=check_input_hash,
         extra_flags=extra_flags,
     )
+    data = yaml.load(conda_lock_output)
+    metadata = data["metadata"]
+    if set(metadata["platforms"]).difference(plan.platforms):
+        for platform, names in _read_skipped_by_platform(
+            previous,
+            conda_lock_output,
+        ).items():
+            plan.skipped.setdefault(platform, set(names))
+    if _write_lock_exclusions(metadata, plan.skipped):
+        yaml.dump(data, conda_lock_output)
     print(f"✅ Global dependencies locked successfully in `{conda_lock_output}`.")
-    return conda_lock_output
+    return conda_lock_output, plan.platforms
 
 
 class LockSpec(NamedTuple):
@@ -216,12 +537,6 @@ def _add_package_to_lock(
     return key
 
 
-def _strip_pip_extras(name: str) -> str:
-    if not name.endswith("]") or "[" not in name:
-        return name
-    return name.split("[", 1)[0]
-
-
 def _find_lock_key(
     *,
     name: str,
@@ -234,11 +549,11 @@ def _find_lock_key(
         return key
     if which != "pip":
         return None
-    normalized_name = canonicalize_name(_strip_pip_extras(name))
+    normalized_name = dependency_name_key(name, which)
     for _which, _platform, _name in packages:
         if _which != which or _platform != platform:
             continue
-        if canonicalize_name(_strip_pip_extras(_name)) == normalized_name:
+        if dependency_name_key(_name, which) == normalized_name:
             return (_which, _platform, _name)
     return None
 
@@ -290,9 +605,7 @@ def _handle_missing_keys(
     locked_keys: set[tuple[CondaPip, Platform, str]],
     missing_keys: set[tuple[CondaPip, Platform, str]],
     locked: list[dict[str, Any]],
-    skip_dependencies: list[str],
 ) -> None:
-    _discard_skipped_missing_keys(missing_keys, skip_dependencies)
     add_pkg = partial(
         _add_package_with_dependencies_to_lock,
         lock_spec=lock_spec,
@@ -345,29 +658,58 @@ def _handle_missing_keys(
         print(f"❌ Missing keys {missing_keys}")
 
 
-def _discard_skipped_missing_keys(
-    missing_keys: set[tuple[CondaPip, Platform, str]],
-    skip_dependencies: list[str],
-) -> None:
-    if not skip_dependencies:
-        return
-    skipped = {canonicalize_name(_strip_pip_extras(name)) for name in skip_dependencies}
-    for key in list(missing_keys):
-        if canonicalize_name(_strip_pip_extras(key[2])) in skipped:
-            missing_keys.discard(key)
+def _untouched_lock_root(
+    candidate: MergedSourceCandidate,
+    platform: Platform,
+    lock_spec: LockSpec,
+) -> Spec:
+    """Prefer the current winner, falling back to the locked alternative."""
+
+    def is_present(spec: Spec) -> bool:
+        return (
+            _find_lock_key(
+                name=spec.name,
+                which=spec.which,
+                platform=platform,
+                packages=lock_spec.packages,
+            )
+            is not None
+        )
+
+    if is_present(candidate.spec):
+        return candidate.spec
+    return next(
+        (
+            alt
+            for req in (*candidate.requirements, *candidate.competing_requirements)
+            for spec in (req.alternative, req.spec)
+            if (alt := _applicable_alternative(spec, platform)) is not None
+            and is_present(alt)
+        ),
+        candidate.spec,
+    )
 
 
 def _conda_lock_subpackage(
     *,
     file: Path,
     lock_spec: LockSpec,
-    channels: list[str],
-    platforms: list[Platform],
+    global_metadata: dict[str, Any],
     yaml: YAML | None,  # Passing this to preserve order!
-    skip_dependencies: list[str] | None = None,
+    skip_keys: dict[str, _SkipKeys] | None = None,
+    ignore_pins: list[str] | None = None,
+    overwrite_pins: list[str] | None = None,
+    refreshed_platforms: list[Platform] | None = None,
 ) -> Path:
-    skip_dependencies = skip_dependencies or []
-    requirements = parse_requirements(file, skip_dependencies=skip_dependencies)
+    platforms: list[Platform] = global_metadata["platforms"]
+    requirements = parse_requirements(
+        file,
+        ignore_pins=ignore_pins,
+        overwrite_pins=overwrite_pins,
+    )
+    untouched = set(platforms).difference(refreshed_platforms or platforms)
+    skip_keys = skip_keys or {}
+    skipped: dict[str, set[str]] = {}
     locked: list[dict[str, Any]] = []
     locked_keys: set[tuple[CondaPip, Platform, str]] = set()
     missing_keys: set[tuple[CondaPip, Platform, str]] = set()
@@ -380,29 +722,32 @@ def _conda_lock_subpackage(
         missing_keys=missing_keys,
     )
 
-    selected = collapse_selected_universals(
-        select_conda_like_requirements(requirements.dependency_entries, platforms),
-        platforms,
-    )
-    for target_platform, candidates in selected.items():
-        candidate_platforms = (
-            platforms if target_platform is None else [target_platform]
-        )
-        for candidate in candidates:
-            if candidate.spec.name.startswith("__"):  # pragma: no cover
-                continue
-            for candidate_platform in candidate_platforms:
-                add_pkg(
-                    name=candidate.spec.name,
-                    which=candidate.source,
-                    platform=candidate_platform,
+    for target in platforms:
+        plan = _plan_lock(requirements, [target], skip_keys.get(target, {}))
+        skipped.update(plan.skipped)
+        if plan.pip_platforms:
+            if ("conda", target, "pip") not in lock_spec.packages:
+                msg = (
+                    f"Global lock is missing Conda `pip` on {target} for `{file}`. "
+                    "Regenerate the global lock."
                 )
+                raise PartialLockError(msg)
+            add_pkg(name="pip", which="conda", platform=target)
+        selected = select_conda_like_requirements(plan.entries, [target])
+        for candidate in selected.get(target, []):
+            spec = (
+                _untouched_lock_root(candidate, target, lock_spec)
+                if target in untouched
+                else candidate.spec
+            )
+            if spec.name.startswith("__"):  # pragma: no cover
+                continue
+            add_pkg(name=spec.name, which=spec.which, platform=target)
     _handle_missing_keys(
         lock_spec=lock_spec,
         locked_keys=locked_keys,
         missing_keys=missing_keys,
         locked=locked,
-        skip_dependencies=skip_dependencies,
     )
 
     # Sort locked packages by manager, name, platform
@@ -415,19 +760,20 @@ def _conda_lock_subpackage(
             package["dependencies"] = dict(sorted(deps.items()))
 
     if yaml is None:  # pragma: no cover
-        # When passing the same YAML instance that is used to load the file,
-        # we preserve the order of the keys.
         yaml = YAML(typ="rt")
     yaml.default_flow_style = False
     yaml.width = 4096
     yaml.representer.ignore_aliases = lambda *_: True  # Disable anchors
-    conda_lock_output = file.parent / "conda-lock.yml"
     metadata = {
         "content_hash": dict.fromkeys(platforms, "unidep-is-awesome"),
-        "channels": [{"url": c, "used_env_vars": []} for c in channels],
+        "channels": global_metadata["channels"],
         "platforms": platforms,
         "sources": [str(file)],
     }
+    conda_lock_output = file.parent / "conda-lock.yml"
+    if custom := global_metadata.get("custom_metadata"):
+        metadata["custom_metadata"] = dict(custom)
+    _write_lock_exclusions(metadata, skipped)
     with conda_lock_output.open("w") as fp:
         yaml.dump({"version": 1, "metadata": metadata, "package": locked}, fp)
     add_comment_to_file(
@@ -495,14 +841,21 @@ def _conda_lock_subpackages(
     directory: Path,
     depth: int,
     conda_lock_file: str | Path,
-    skip_dependencies: list[str] | None = None,
+    *,
+    ignore_pins: list[str] | None = None,
+    overwrite_pins: list[str] | None = None,
+    refreshed_platforms: list[Platform] | None = None,
 ) -> list[Path]:
-    skip_dependencies = skip_dependencies or []
     conda_lock_file = Path(conda_lock_file)
     with YAML(typ="rt") as yaml, conda_lock_file.open() as fp:
         data = yaml.load(fp)
-    channels = [c["url"] for c in data["metadata"]["channels"]]
-    platforms = data["metadata"]["platforms"]
+    skip_keys = {
+        platform: dependency_name_keys(names)
+        for platform, names in _read_skipped_by_platform(
+            data["metadata"],
+            conda_lock_file,
+        ).items()
+    }
     lock_spec = _parse_conda_lock_packages(data["package"])
 
     lock_files: list[Path] = []
@@ -516,10 +869,12 @@ def _conda_lock_subpackages(
         sublock_file = _conda_lock_subpackage(
             file=file,
             lock_spec=lock_spec,
-            channels=channels,
-            platforms=platforms,
+            global_metadata=data["metadata"],
             yaml=yaml,
-            skip_dependencies=skip_dependencies,
+            skip_keys=skip_keys,
+            ignore_pins=ignore_pins,
+            overwrite_pins=overwrite_pins,
+            refreshed_platforms=refreshed_platforms,
         )
         print(f"📝 Generated lock file for `{file}`: `{sublock_file}`")
         lock_files.append(sublock_file)
@@ -550,10 +905,16 @@ def conda_lock_command(
         sys.exit(1)
     if extra_flags:
         extra_flags = extra_flags[1:]
+        if any(
+            flag == "--platform" or flag.startswith(("--platform=", "-p"))
+            for flag in extra_flags
+        ):
+            msg = "Pass `-p` / `--platform` to `unidep conda-lock` before `--`."
+            raise PartialLockError(msg)
         if verbose:
             print(f"📝 Extra flags for `conda-lock lock`: {extra_flags}")
 
-    conda_lock_output = _conda_lock_global(
+    conda_lock_output, refreshed_platforms = _conda_lock_global(
         depth=depth,
         directory=directory,
         files=files,
@@ -572,7 +933,9 @@ def conda_lock_command(
         directory=directory,
         depth=depth,
         conda_lock_file=conda_lock_output,
-        skip_dependencies=skip_dependencies,
+        ignore_pins=ignore_pins,
+        overwrite_pins=overwrite_pins,
+        refreshed_platforms=refreshed_platforms,
     )
     mismatches = _check_consistent_lock_files(
         global_lock_file=conda_lock_output,

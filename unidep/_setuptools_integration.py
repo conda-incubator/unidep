@@ -25,6 +25,7 @@ from unidep._dependency_selection import (
 from unidep.utils import (
     _DIRECT_PIP_REFERENCE,
     build_pep508_environment_marker,
+    dependency_name_keys,
     format_pip_requirement,
     is_pip_installable,
     package_name_from_path,
@@ -188,6 +189,7 @@ def get_python_dependencies(
         identifiers=identifiers,
     )
     overwrite = _parse_overwrite_pins(overwrite_pins or [])
+    skip_keys = dependency_name_keys(skip_dependencies or ())
 
     def _export(entries: list[DependencyEntry], group: str | None) -> list[str]:
         direct, fallbacks, includes = _build_local_requirements(
@@ -223,7 +225,7 @@ def get_python_dependencies(
             identifiers,
             ignore_pins or [],
             overwrite,
-            skip_dependencies or [],
+            skip_keys,
             source_file=p.path,
             optional_group=group,
         )

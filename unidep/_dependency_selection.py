@@ -3,11 +3,10 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Optional, cast
 
 from packaging.specifiers import InvalidSpecifier, Specifier
-from packaging.utils import canonicalize_name
 from packaging.version import Version
 
 from unidep._conflicts import (
@@ -16,7 +15,7 @@ from unidep._conflicts import (
     extract_version_operator,
 )
 from unidep.platform_definitions import PLATFORM_SELECTOR_MAP, CondaPip, Platform, Spec
-from unidep.utils import split_pip_marker
+from unidep.utils import dependency_name_key, split_pip_marker
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -37,6 +36,7 @@ class SourceRequirement:
     extras: tuple[str, ...]
     declared_platforms: tuple[Platform, ...] | None
     origin: DependencyOrigin
+    alternative: Spec | None
     marker: str = ""
 
 
@@ -48,6 +48,8 @@ class MergedSourceCandidate:
     family_keys: tuple[FamilyKey, ...]
     requirements: tuple[SourceRequirement, ...]
     declared_scopes: tuple[tuple[Platform, ...] | None, ...]
+    # Keep losing declarations without merging their pins into the winner.
+    competing_requirements: tuple[SourceRequirement, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -348,8 +350,7 @@ def _entry_family_key(entry: DependencyEntry) -> FamilyKey:
     conda_name = entry.conda.name if entry.conda is not None else None
     pip_name = None
     if entry.pip is not None:
-        base_name, _extras = _parse_pip_name(entry.pip.name)
-        pip_name = canonicalize_name(base_name)
+        pip_name = dependency_name_key(entry.pip.name, "pip")
     return (conda_name, pip_name)
 
 
@@ -359,6 +360,7 @@ def _source_requirement_from_spec(
     family_key: FamilyKey,
     origin: DependencyOrigin,
     declared_platforms: tuple[Platform, ...] | None,
+    alternative: Spec | None,
 ) -> SourceRequirement:
     normalized_name: str
     marker = ""
@@ -367,7 +369,7 @@ def _source_requirement_from_spec(
             pin, marker = split_pip_marker(spec.pin)
             spec = spec._replace(pin=pin or None)
         base_name, extras = _parse_pip_name(spec.name)
-        normalized_name = canonicalize_name(base_name)
+        normalized_name = dependency_name_key(base_name, "pip")
     else:
         base_name = spec.name
         extras = ()
@@ -381,6 +383,7 @@ def _source_requirement_from_spec(
         extras=extras,
         declared_platforms=declared_platforms,
         origin=origin,
+        alternative=alternative,
         marker=marker,
     )
 
@@ -452,7 +455,7 @@ def _build_platform_candidates(
     components = _family_components(keys)
     grouped: dict[tuple[FamilyKey, TargetPlatform], list[SourceRequirement]] = {}
     for entry, family_key in zip(entries, keys):
-        for spec in (entry.conda, entry.pip):
+        for spec, alternative in ((entry.conda, entry.pip), (entry.pip, entry.conda)):
             if spec is None or (pip_only and spec.which == "conda"):
                 continue
             declared_platforms, targets = _entry_targets(
@@ -464,6 +467,7 @@ def _build_platform_candidates(
                 family_key=family_key,
                 origin=entry.origin,
                 declared_platforms=declared_platforms,
+                alternative=alternative,
             )
             for platform in targets:
                 key = (components[family_key], platform)
@@ -504,17 +508,34 @@ def _choose_by_precedence(
     return conda
 
 
+def _with_competing_requirements(
+    winner: MergedSourceCandidate,
+    *losers: MergedSourceCandidate,
+) -> MergedSourceCandidate:
+    return replace(
+        winner,
+        competing_requirements=winner.competing_requirements
+        + tuple(
+            req
+            for loser in losers
+            for req in (*loser.requirements, *loser.competing_requirements)
+        ),
+    )
+
+
 def _select_platform_candidates(
     candidates: PlatformCandidates,
 ) -> list[MergedSourceCandidate]:
     conda = candidates.conda
     if conda is None:
         return candidates.pip
+    if not candidates.pip:
+        return [conda]
     pip_winners = [
         pip for pip in candidates.pip if _choose_by_precedence(conda, pip) is pip
     ]
     if not pip_winners:
-        return [conda]
+        return [_with_competing_requirements(conda, *candidates.pip)]
     if len(pip_winners) != len(candidates.pip):
         msg = (
             f"Cannot select one installer for '{conda.normalized_name}' on "
@@ -522,7 +543,7 @@ def _select_platform_candidates(
             "both Conda and Pip. Make the sources or marker scopes consistent."
         )
         raise ValueError(msg)
-    return pip_winners
+    return [_with_competing_requirements(winner, conda) for winner in pip_winners]
 
 
 def _merge_candidate_group(
@@ -533,7 +554,12 @@ def _merge_candidate_group(
     requirements = [
         requirement for candidate in ordered for requirement in candidate.requirements
     ]
-    return _merge_source_requirements(source, requirements)
+    return replace(
+        _merge_source_requirements(source, requirements),
+        competing_requirements=tuple(
+            req for candidate in ordered for req in candidate.competing_requirements
+        ),
+    )
 
 
 def _can_reconcile_cross_source_collision(

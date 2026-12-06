@@ -100,6 +100,7 @@ def test_global_lock_validates_indices_before_writing_environment(
 ) -> None:
     if token_is_set:
         monkeypatch.setenv("UNIDEP_TEST_TOKEN", "example-secret")
+        (tmp_path / "conda-lock.yml").write_text("metadata: {platforms: [linux-64]}\n")
     else:
         monkeypatch.delenv("UNIDEP_TEST_TOKEN", raising=False)
     expected = (
@@ -111,7 +112,7 @@ def test_global_lock_validates_indices_before_writing_environment(
         )
     )
     with patch("unidep._conda_lock._run_conda_lock") as run, expected:
-        lock = _conda_lock_global(
+        lock, platforms = _conda_lock_global(
             depth=1,
             directory=tmp_path,
             files=index_command_projects,
@@ -132,6 +133,7 @@ def test_global_lock_validates_indices_before_writing_environment(
         return
 
     assert lock == tmp_path / "conda-lock.yml"
+    assert platforms == ["linux-64"]
     run.assert_called_once()
     environment, destination = run.call_args.args
     assert destination == lock

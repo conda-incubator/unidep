@@ -25,12 +25,19 @@ from ruamel.yaml.comments import CommentedMap, CommentedSeq
 from unidep._conflicts import extract_version_operator
 from unidep._env_vars import parse_env_vars
 from unidep._version import __version__
-from unidep.platform_definitions import Platform, Spec, platforms_from_selector
+from unidep.platform_definitions import (
+    CondaPip,
+    Platform,
+    Spec,
+    platforms_from_selector,
+)
 from unidep.utils import (
     LocalDependency,
     LocalDependencyUse,
     PathWithExtras,
     defaultdict_to_dict,
+    dependency_name_key,
+    dependency_name_keys,
     is_pip_installable,
     parse_folder_or_filename,
     parse_package_str,
@@ -42,7 +49,7 @@ from unidep.utils import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Container, Iterator, Sequence
     from typing import Literal
 
     from unidep._env_vars import EnvVarCommand
@@ -121,7 +128,7 @@ def _parse_dependency(
     identifier: int,
     ignore_pins: list[str],
     overwrite_pins: dict[str, str | None],
-    skip_dependencies: list[str],
+    skip_keys: Container[tuple[CondaPip, str]],
 ) -> list[Spec]:
     name, pin, selector = parse_package_str(dependency)
     marker = ""
@@ -130,8 +137,6 @@ def _parse_dependency(
         pin = pin_str or None
     if name in ignore_pins:
         pin = None
-    if name in skip_dependencies:
-        return []
     if name in overwrite_pins:
         pin = overwrite_pins[name]
     if marker:
@@ -140,12 +145,12 @@ def _parse_dependency(
     if comment and selector is None:
         selector = selector_from_comment(comment)
     identifier_hash = _identifier(identifier, selector)
-    if which == "both":
-        return [
-            Spec(name, "conda", pin, identifier_hash, selector),
-            Spec(name, "pip", pin, identifier_hash, selector),
-        ]
-    return [Spec(name, which, pin, identifier_hash, selector)]
+    managers: tuple[CondaPip, ...] = ("conda", "pip") if which == "both" else (which,)
+    return [
+        Spec(name, manager, pin, identifier_hash, selector)
+        for manager in managers
+        if (manager, dependency_name_key(name, manager)) not in skip_keys
+    ]
 
 
 class DependencyOrigin(NamedTuple):
@@ -781,7 +786,7 @@ def _parse_requirements_with_env_vars(
     """Parse the requirements and collect credential commands from the same files."""
     paths_with_extras = _to_path_with_extras(paths, extras)
     ignore_pins = ignore_pins or []
-    skip_dependencies = skip_dependencies or []
+    skip_keys = dependency_name_keys(skip_dependencies or ())
     overwrite_pins_map = _parse_overwrite_pins(overwrite_pins or [])
 
     loaded_data: list[_LoadedRequirementData] = []
@@ -849,7 +854,7 @@ def _parse_requirements_with_env_vars(
                 identifiers,
                 ignore_pins,
                 overwrite_pins_map,
-                skip_dependencies,
+                skip_keys,
                 optional_group=group,
                 source_file=loaded.path,
                 local_dependency_chain=loaded.local_dependency_chain,
@@ -898,7 +903,7 @@ def _add_dependencies(
     identifiers: Iterator[int],
     ignore_pins: list[str],
     overwrite_pins_map: dict[str, str | None],
-    skip_dependencies: list[str],
+    skip_keys: Container[tuple[CondaPip, str]],
     *,
     optional_group: str | None = None,
     source_file: Path,
@@ -923,7 +928,7 @@ def _add_dependencies(
                 identifier,
                 ignore_pins,
                 overwrite_pins_map,
-                skip_dependencies,
+                skip_keys,
             )
             if not specs:
                 continue
@@ -954,7 +959,7 @@ def _add_dependencies(
                     identifier,
                     ignore_pins,
                     overwrite_pins_map,
-                    skip_dependencies,
+                    skip_keys,
                 )
                 if not specs:
                     continue

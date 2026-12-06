@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import platform
 import re
@@ -30,7 +31,6 @@ from unidep._cli import (
     _capitalize_dir,
     _check_conda_prefix,
     _collect_available_optional_dependency_groups,
-    _collect_selected_conda_like_platforms,
     _conda_dependencies_with_required_pip,
     _conda_env_list,
     _conda_info,
@@ -54,6 +54,7 @@ from unidep._cli import (
 )
 from unidep._dependencies_parsing import parse_requirements
 from unidep._setuptools_integration import _deps
+from unidep.utils import collect_selector_platforms
 
 REPO_ROOT = Path(__file__).parent.parent
 
@@ -1207,7 +1208,7 @@ def test_flatten_selected_dependency_entries_includes_optional_groups(
     ]
 
 
-def test_collect_selected_conda_like_platforms_uses_both_source_selectors(
+def test_collect_selector_platforms_uses_both_source_selectors(
     tmp_path: Path,
 ) -> None:
     req_file = tmp_path / "requirements.yaml"
@@ -1222,19 +1223,14 @@ def test_collect_selected_conda_like_platforms_uses_both_source_selectors(
     )
 
     requirements = parse_requirements(req_file)
-    entries = _flatten_selected_dependency_entries(
-        requirements.dependency_entries,
-        requirements.optional_dependency_entries,
-    )
-
-    assert _collect_selected_conda_like_platforms(entries) == [
+    assert collect_selector_platforms(requirements.requirements) == [
         "linux-64",
         "osx-64",
         "osx-arm64",
     ]
 
 
-def test_collect_selected_conda_like_platforms_preserves_selector_platforms(
+def test_collect_selector_platforms_preserves_selector_platforms(
     tmp_path: Path,
 ) -> None:
     req_file = tmp_path / "requirements.yaml"
@@ -1249,12 +1245,7 @@ def test_collect_selected_conda_like_platforms_preserves_selector_platforms(
     )
 
     requirements = parse_requirements(req_file)
-    entries = _flatten_selected_dependency_entries(
-        requirements.dependency_entries,
-        requirements.optional_dependency_entries,
-    )
-
-    assert _collect_selected_conda_like_platforms(entries) == [
+    assert collect_selector_platforms(requirements.requirements) == [
         "osx-64",
         "osx-arm64",
     ]
@@ -2146,6 +2137,86 @@ def test_install_dry_run_new_conda_environment(
         display_prefix = prefix if target == "prefix" else Path("<conda-env:brand-new>")
         python = display_prefix / ("python.exe" if os.name == "nt" else "bin/python")
         assert f"{python} -m pip install" in out
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["legacy", "other-platform", "repair", "omit-pip", "skip-name", "all"],
+)
+def test_partial_lock_dry_run_from_active_sources(
+    tmp_path: Path,
+    conda_cli: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    mode: str,
+) -> None:
+    req = tmp_path / "requirements.yaml"
+    req.write_text(
+        "dependencies:\n"
+        "  - pip: some-pkg[extra] >=2 ; python_version >= '3.10'\n"
+        "  - pip: transitive_pkg\n  - conda: conda-alt\n    pip: paired-pkg >=2\n"
+        "  - conda: wrong-alt  # [win]\n    pip: active-pkg >=2\n"
+        "  - pip: on-win  # [win]\n  - pip: unlisted\n"
+        "optional_dependencies:\n  requested:\n    - pip: optional-pkg =1\n"
+        "  dormant:\n    - pip: dormant-pkg\n",
+    )
+    lock = tmp_path / "conda-lock.yml"
+    scope = "osx-arm64" if mode == "other-platform" else "linux-64"
+    names = "SOME.PKG transitive-pkg paired-pkg active-pkg on-win optional-pkg dormant-pkg not-declared".split()
+    skipped = json.dumps({scope: names})
+    metadata = (
+        "metadata: {}\n"
+        if mode == "legacy"
+        else f"metadata:\n  custom_metadata:\n    unidep.skipped_dependencies: '{skipped}'\n"
+    )
+    lock.write_text(
+        "# File generated with: `unidep conda-lock --skip-dependency some-pkg`\n"
+        f"{metadata}package:\n"
+        "  - {name: TRANSITIVE-PKG, manager: pip, platform: linux-64, version: '1'}\n"
+        "  - {name: some-pkg, manager: pip, platform: win-64, version: '2'}\n"
+        "  - {name: conda-alt, manager: conda, platform: linux-64, version: '2'}\n"
+        "  - {name: wrong-alt, manager: conda, platform: linux-64, version: '2'}\n",
+    )
+    command = (
+        ["install-all", "-d", str(tmp_path)]
+        if mode == "all"
+        else ["install", f"{req}[requested]"]
+    )
+    monkeypatch.setattr(cli, "identify_current_platform", lambda: "linux-64")
+    flags = "-n target --dry-run --skip-local --no-uv --ignore-pin some-pkg[extra] --overwrite-pin optional-pkg=4".split()
+    flags += {
+        "omit-pip": ["--skip-pip"],
+        "skip-name": ["--skip-dependency", "SOME_PKG"],
+    }.get(mode, [])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["unidep", *command, "-f", str(lock), *flags],
+    )
+    with patch("subprocess.run") as run:
+        main()
+    run.assert_not_called()
+    out = capsys.readouterr().out
+    assert "Creating conda environment" in out
+    if mode in {"legacy", "other-platform", "omit-pip"}:
+        assert "Installing pip dependencies" not in out
+    else:
+        assert f"{conda_cli} run --name target" in out
+        assert " -m pip install " in out
+        assert ("some-pkg[extra]; python_version >= '3.10'" in out) == (
+            mode != "skip-name"
+        )
+        assert "active-pkg >=2" in out
+        assert ("optional-pkg ==4" in out) == (mode != "all")
+    for ignored in [
+        "dormant-pkg",
+        "not-declared",
+        "unlisted",
+        "transitive_pkg",
+        "paired-pkg",
+        "on-win",
+    ]:
+        assert ignored not in out
 
 
 def test_install_uses_python_from_existing_prefix(

@@ -738,6 +738,7 @@ pip_indices:
 dependencies:
   - pip: requests
 """)
+        (tmp_path / "conda-lock.yml").write_text("metadata: {platforms: [linux-64]}\n")
 
         _conda_lock_global(
             depth=1,

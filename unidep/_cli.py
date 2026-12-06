@@ -28,7 +28,12 @@ from unidep._conda_env import (
     create_conda_env_specification,
     write_conda_environment_file,
 )
-from unidep._conda_lock import conda_lock_command
+from unidep._conda_lock import (
+    PartialLockError,
+    conda_lock_command,
+    plan_lock_repair,
+    read_lock_exclusions,
+)
 from unidep._dependencies_parsing import (
     DependencyEntry,
     _load,
@@ -56,6 +61,7 @@ from unidep._version import __version__
 from unidep.platform_definitions import Platform
 from unidep.utils import (
     add_comment_to_file,
+    collect_selector_platforms,
     escape_unicode,
     get_package_version,
     identify_current_platform,
@@ -153,21 +159,6 @@ def _merge_optional_dependency_extras(
 
     selected_groups = list(dict.fromkeys(optional_dependencies))
     return [selected_groups.copy() for _ in found_files]
-
-
-def _collect_selected_conda_like_platforms(
-    entries: list[DependencyEntry],
-) -> list[Platform]:
-    """Collect all platforms referenced directly by dependency selectors."""
-    selector_platforms: set[Platform] = set()
-    for entry in entries:
-        for spec in (entry.conda, entry.pip):
-            if spec is None or spec.selector is None:
-                continue
-            entry_platforms = spec.platforms()
-            if entry_platforms is not None:
-                selector_platforms.update(entry_platforms)
-    return sorted(selector_platforms)
 
 
 def _add_common_args(  # noqa: PLR0912, C901
@@ -353,9 +344,9 @@ def _add_common_args(  # noqa: PLR0912, C901
             "-f",
             "--conda-lock-file",
             type=Path,
-            help="Path to the `conda-lock.yml` file to use for creating the new"
-            " environment. Assumes that the lock file contains all dependencies."
-            " Must be used with `--conda-env-name` or `--conda-env-prefix`.",
+            help="Path to a Conda lock file to create the environment from. For a"
+            " partial lock, deferred pip dependencies are installed from the source"
+            " files. Must be used with `--conda-env-name` or `--conda-env-prefix`.",
         )
     if "no-uv" in options:
         sub_parser.add_argument(
@@ -1134,17 +1125,15 @@ def _python_executable(
                 file=sys.stderr,
             )
             sys.exit(1)
-        conda_env_prefix = (
-            _conda_env_name_to_prefix(
+        if dry_run:
+            conda_env_prefix = Path(f"<conda-env:{conda_env_name}>")
+        else:
+            assert conda_executable is not None
+            conda_env_prefix = _conda_env_name_to_prefix(
                 conda_executable,
                 conda_env_name,
-                raise_if_not_found=not dry_run,
             )
-            if conda_executable is not None
-            else None
-        )
-        if conda_env_prefix is None:
-            conda_env_prefix = Path(f"<conda-env:{conda_env_name}>")
+            assert conda_env_prefix is not None
     elif conda_env_prefix is None:
         return sys.executable
     if platform.system() == "Windows":  # pragma: no cover
@@ -1333,22 +1322,45 @@ def _install_command(  # noqa: PLR0912, PLR0915
         verbose=verbose,
         extras=[f.extras for f in paths_with_extras],
     )
-    platforms = [identify_current_platform()]
+    target = identify_current_platform()
     env_entries = _flatten_selected_dependency_entries(
         requirements.dependency_entries,
         requirements.optional_dependency_entries,
     )
-    env_spec = create_conda_env_specification(
-        env_entries,
-        requirements.channels,
-        requirements.pip_indices,
-        platforms=platforms,
-    )
     if not conda_executable:  # None or empty string
         conda_executable = _maybe_conda_executable()
-    if no_dependencies or conda_lock_file:  # Assume the lock has all dependencies
-        skip_pip = True
+    if conda_lock_file:
+        if conda_executable is None:
+            print(
+                "❌ A conda executable is required with `--conda-lock-file`.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        pip_specs, unsupported = plan_lock_repair(
+            env_entries,
+            target,
+            read_lock_exclusions(conda_lock_file, target),
+            skip_pip=skip_pip or no_dependencies,
+            skip_conda=skip_conda or no_dependencies,
+        )
+        if unsupported:
+            msg = (
+                f"Partial lock does not satisfy Conda dependencies on {target}: "
+                f"{', '.join(unsupported)}. Regenerate the lock without those "
+                "exclusions or pass `--skip-conda` or `--skip-dependency NAME`."
+            )
+            raise PartialLockError(msg)
+        conda_specs: list[str | dict[str, str]] = []
         skip_conda = True
+    else:
+        env_spec = create_conda_env_specification(
+            env_entries,
+            requirements.channels,
+            platforms=[target],
+        )
+        pip_specs = [] if skip_pip or no_dependencies else env_spec.pip
+        conda_specs = env_spec.conda
+        skip_conda = skip_conda or no_dependencies
 
     if skip_local:
         local_paths = InstallableLocalPaths(all_paths=[], dependency_paths=[])
@@ -1357,9 +1369,9 @@ def _install_command(  # noqa: PLR0912, PLR0915
             paths_with_extras,
             verbose=verbose,
         )
-    install_pip_dependencies = bool(env_spec.pip) and not skip_pip
+    install_pip_dependencies = bool(pip_specs)
     needs_python = install_pip_dependencies or bool(local_paths.all_paths)
-    active_indices = env_spec.pip_indices if needs_python else ()
+    active_indices = requirements.pip_indices if needs_python else ()
     index_commands = (
         {
             name: env_vars[name]
@@ -1384,12 +1396,7 @@ def _install_command(  # noqa: PLR0912, PLR0915
             file=sys.stderr,
         )
     if conda_lock_file:
-        if conda_executable is None:
-            print(
-                "❌ A conda executable is required with `--conda-lock-file`.",
-                file=sys.stderr,
-            )
-            sys.exit(1)
+        assert conda_executable is not None
         _create_env_from_lock(
             conda_lock_file,
             conda_executable,
@@ -1400,7 +1407,7 @@ def _install_command(  # noqa: PLR0912, PLR0915
         )
 
     conda_dependencies = _conda_dependencies_with_required_pip(
-        env_spec.conda,
+        conda_specs,
         has_pip_dependencies=install_pip_dependencies,
         has_local_install_targets=bool(local_paths.all_paths),
         skip_conda=skip_conda,
@@ -1415,8 +1422,8 @@ def _install_command(  # noqa: PLR0912, PLR0915
                 file=sys.stderr,
             )
             sys.exit(1)
-        channel_args = ["--override-channels"] if env_spec.channels else []
-        for channel in env_spec.channels:
+        channel_args = ["--override-channels"] if requirements.channels else []
+        for channel in requirements.channels:
             channel_args.extend(["--channel", channel])
         conda_env_args = _maybe_create_conda_env_args(
             conda_executable,
@@ -1479,7 +1486,7 @@ def _install_command(  # noqa: PLR0912, PLR0915
             installer = [*conda_run, python_executable, "-m", "pip", "install"]
         _run_pip_install(
             installer,
-            [*local_dependency_args, *env_spec.pip],
+            [*local_dependency_args, *pip_specs],
             index_args=index_args,
             label="Installing pip dependencies",
             dry_run=dry_run,
@@ -1700,7 +1707,6 @@ def _merge_command(
     verbose: bool,
     optional_dependencies: list[str] | None = None,
     all_optional_dependencies: bool = False,
-    validate_pip_indices: bool = False,
 ) -> None:  # pragma: no cover
     # When using stdout, suppress verbose output
     verbose = verbose and not stdout
@@ -1739,7 +1745,10 @@ def _merge_command(
     platforms = resolve_platforms(
         requested_platforms=platforms,
         declared_platforms=requirements.platforms,
-        selector_platforms=_collect_selected_conda_like_platforms(env_entries),
+        selector_platforms=collect_selector_platforms(
+            requirements.requirements,
+            requirements.optional_dependencies,
+        ),
     )
     env_spec = create_conda_env_specification(
         env_entries,
@@ -1748,8 +1757,6 @@ def _merge_command(
         platforms,
         selector=selector,
     )
-    if validate_pip_indices and env_spec.pip:
-        _validate_pip_indices_env_vars(env_spec.pip_indices)
     output_file = None if stdout else output
     write_conda_environment_file(env_spec, output_file, name, verbose=verbose)
     if output_file:
@@ -2165,6 +2172,10 @@ def main() -> None:
     """Run the command-line tool with user-facing error reporting."""
     try:
         _main()
-    except (MissingPipIndexEnvironmentVariablesError, EnvVarCommandError) as error:
+    except (
+        EnvVarCommandError,
+        MissingPipIndexEnvironmentVariablesError,
+        PartialLockError,
+    ) as error:
         print(f"❌ {error}", file=sys.stderr)
         sys.exit(1)

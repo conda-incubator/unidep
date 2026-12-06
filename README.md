@@ -972,10 +972,10 @@ options:
                         can be repeated to overwrite the pins of multiple
                         packages.
   -f, --conda-lock-file CONDA_LOCK_FILE
-                        Path to the `conda-lock.yml` file to use for creating
-                        the new environment. Assumes that the lock file
-                        contains all dependencies. Must be used with `--conda-
-                        env-name` or `--conda-env-prefix`.
+                        Path to a Conda lock file to create the environment
+                        from. For a partial lock, deferred pip dependencies
+                        are installed from the source files. Must be used with
+                        `--conda-env-name` or `--conda-env-prefix`.
   --no-uv               Disables the use of `uv` for pip install. By default,
                         `uv` is used if it is available in the PATH.
 ```
@@ -1065,10 +1065,10 @@ options:
                         can be repeated to overwrite the pins of multiple
                         packages.
   -f, --conda-lock-file CONDA_LOCK_FILE
-                        Path to the `conda-lock.yml` file to use for creating
-                        the new environment. Assumes that the lock file
-                        contains all dependencies. Must be used with `--conda-
-                        env-name` or `--conda-env-prefix`.
+                        Path to a Conda lock file to create the environment
+                        from. For a partial lock, deferred pip dependencies
+                        are installed from the source files. Must be used with
+                        `--conda-env-name` or `--conda-env-prefix`.
   --no-uv               Disables the use of `uv` for pip install. By default,
                         `uv` is used if it is available in the PATH.
 ```
@@ -1079,6 +1079,21 @@ options:
 
 Use `unidep conda-lock` on one or multiple `requirements.yaml` files and output the conda-lock file.
 Optionally, when using a monorepo with multiple subpackages (with their own `requirements.yaml` files), generate a lock file for each subpackage.
+
+To defer a private pip dependency until install time, generate a partial lock:
+
+```bash
+unidep conda-lock --skip-dependency my-private-package
+unidep install . -f conda-lock.yml -n myenv
+# Or: unidep install-all -f conda-lock.yml -n myenv
+```
+
+UniDep installs the lock first, then installs omitted pip requirements from the active source files and requested extras. Keep those files available and provide the credentials referenced by `pip_indices` through environment variables or [install-time `env_vars` commands](#resolve-credentials-at-install-time). You can defer those credentials at lock time only if no pip roots remain for the solver. Repair uses standard pip/uv resolution, which can also change dependency versions in the environment, so a partial lock is less reproducible than a complete lock.
+
+Skipping a dependency declared for both Conda and pip does not change which manager is selected at install time: if Conda wins, the dependency is still treated as Conda. Use a `pip:`-only declaration to ensure pip repair.
+
+Use `--skip-pip`, `--skip-dependency NAME`, or `--no-dependencies` to opt out of pip repair. Omitted Conda requirements require regenerating the lock without those exclusions, or opting out with `--skip-conda`, `--skip-dependency NAME`, or `--no-dependencies`. Regenerate older partial locks to add the metadata needed for repair.
+
 See `unidep conda-lock -h` for more information:
 
 <!-- CODE:BASH:START -->

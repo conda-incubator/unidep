@@ -170,29 +170,20 @@ def test_detect_platform() -> None:
         identify_current_platform()
 
 
-def test_collect_selector_platforms_with_optional_dependencies() -> None:
+def test_collect_selector_platforms_with_spec_dictionaries() -> None:
     requirements = {
-        "numpy": [
-            Spec(name="numpy", which="conda", pin=">=1.20", identifier="a1"),
-            Spec(
-                name="numpy",
-                which="conda",
-                pin=">=1.20",
-                identifier="a2",
-                selector="linux64",
-            ),
-        ],
+        "numpy": [Spec("numpy", "pip"), Spec("numpy", "conda", selector="linux64")],
     }
-    optional_dependencies = {
+    optional = {
         "dev": {
-            "pyobjc": [
-                Spec(name="pyobjc", which="pip", identifier="b1", selector="osx"),
-            ],
-            "pytest": [Spec(name="pytest", which="pip", selector="win")],
+            "pyobjc": [Spec("pyobjc", "pip", selector="osx")],
+            "pytest": [Spec("pytest", "pip", selector="win")],
         },
     }
-
-    assert collect_selector_platforms(requirements, optional_dependencies) == [
+    assert collect_selector_platforms(
+        requirements=requirements,
+        optional_dependencies=optional,
+    ) == [
         "linux-64",
         "osx-64",
         "osx-arm64",
