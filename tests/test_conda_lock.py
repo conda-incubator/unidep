@@ -366,6 +366,10 @@ dependencies = []
 """,
         local_dependencies='    { local = "../core_pkg", pypi = "core-pkg" },\n',
     )
+    with req.open("a") as fp:
+        fp.write(
+            '\n[tool.unidep.env_vars.PRIVATE_REPO_TOKEN]\ncommand = ["must-not-run"]\n',
+        )
     core_lock = core / "conda-lock.yml"
     _write_fake_lock_file(
         core_lock,

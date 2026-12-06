@@ -225,6 +225,7 @@ def test_yaml_top_level_dash_keys_preserve_selectors_and_nested_keys(
         """\
         requires-unidep: ">=3.4.1"
         pip-indices: https://example.org/simple/
+        env-vars: {_Repo_TOKEN: {command: [get-token]}}
         includes: [./unused]
         local-dependencies: [{local: ./local, use: pypi, pypi: local-pkg}]
         platforms: [win-arm64]
@@ -241,6 +242,7 @@ def test_yaml_top_level_dash_keys_preserve_selectors_and_nested_keys(
 
     assert parsed.platforms == ["win-arm64"]
     assert parsed.pip_indices == ("https://example.org/simple/",)
+    assert len(parsed) == 7  # Public positional unpacking must remain supported.
     assert set(parsed.requirements) == {"base-pkg", "local-pkg"}
     assert {spec.selector for spec in parsed.requirements["base-pkg"]} == {"linux64"}
     assert set(parsed.optional_dependencies) == {"dev-tools"}
@@ -249,6 +251,7 @@ def test_yaml_top_level_dash_keys_preserve_selectors_and_nested_keys(
     assert tomllib.loads(yaml_to_toml(path))["tool"]["unidep"] == {
         "requires_unidep": ">=3.4.1",
         "pip_indices": "https://example.org/simple/",
+        "env_vars": {"_Repo_TOKEN": {"command": ["get-token"]}},
         "includes": ["./unused"],
         "local_dependencies": [
             {"local": "./local", "use": "pypi", "pypi": "local-pkg"},
@@ -292,7 +295,7 @@ def test_unknown_top_level_keys(
     path.write_text(content)
     location = f"`{path}`"
     valid = (
-        "channels, dependencies, local_dependencies, name, "
+        "channels, dependencies, env_vars, local_dependencies, name, "
         "optional_dependencies, pip_indices, platforms, "
     )
     if filename == "pyproject.toml":
@@ -308,6 +311,7 @@ def test_unknown_top_level_keys(
 @pytest.mark.parametrize(
     ("filename", "content", "key"),
     [
+        ("requirements.yaml", "env_vars: {}\nenv-vars: {}\n", "env_vars"),
         (
             "requirements.yaml",
             "optional_dependencies: {}\noptional-dependencies: {}\n",
@@ -391,12 +395,15 @@ def test_malformed_config_types_raise_path_qualified_value_errors(
     assert expected in str(error.value)
 
 
-def test_null_optional_groups_are_treated_as_absent(tmp_path: Path) -> None:
+def test_null_optional_config_tables_are_treated_as_absent(tmp_path: Path) -> None:
     path = tmp_path / "requirements.yaml"
-    path.write_text("dependencies: [numpy]\noptional_dependencies: null\n")
+    path.write_text("dependencies: [numpy]\noptional_dependencies: null\nenv_vars:\n")
     parsed = parse_requirements(path, extras="*")
     assert "numpy" in parsed.requirements
     assert not parsed.optional_dependencies
+    assert tomllib.loads(yaml_to_toml(path))["tool"]["unidep"] == {
+        "dependencies": ["numpy"],
+    }
 
 
 def test_directory_discovers_malformed_toml_tool_table(tmp_path: Path) -> None:
@@ -417,6 +424,21 @@ def test_doctor_reports_invalid_optional_dependencies_mapping(tmp_path: Path) ->
     assert finding.details is not None
     assert "`optional_dependencies`" in finding.details
     assert str(path) in finding.details
+
+
+def test_yaml_conversion_and_doctor_validate_env_vars(tmp_path: Path) -> None:
+    path = tmp_path / "requirements.yaml"
+    path.write_text("env_vars: {TOKEN: {command: not-an-argv-list}}\n")
+    with pytest.raises(
+        ValueError,
+        match=r"env_vars\.TOKEN\.command.*requirements\.yaml",
+    ):
+        yaml_to_toml(path)
+
+    (finding,) = _check_project_local_dependencies(tmp_path)
+    assert finding.code == "project-local-dependency-scan-failed"
+    assert finding.details is not None
+    assert "env_vars.TOKEN.command" in finding.details
 
 
 def test_doctor_reports_unsatisfied_requires_unidep(tmp_path: Path) -> None:

@@ -488,16 +488,39 @@ def test_install_omitted_conda_winner(
     mock_subprocess_run.assert_not_called()
 
 
-@pytest.mark.parametrize("installer", ["pip", "uv"])
-def test_partial_install_preflight_and_execution_order(
+@pytest.fixture
+def command_backed_partial_install(
     partial_install: tuple[Path, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Path, list[str]]:
+    lock, args = partial_install
+    source = lock.with_name("requirements.yaml")
+    source.write_text(
+        source.read_text().replace(
+            "/simple/",
+            "/simple/$PARTIAL_TOKEN/$PARTIAL_AMBIENT/",
+        )
+        + "env_vars: {PARTIAL_TOKEN: {command: [get-test-token], refresh: always}}\n",
+    )
+    _write_partial_lock(lock, '{"linux-64": ["private-pkg"]}')
+    monkeypatch.delenv("PARTIAL_TOKEN", raising=False)
+    monkeypatch.setenv("PARTIAL_AMBIENT", "ambient-secret")
+    return lock, args
+
+
+@pytest.mark.parametrize(
+    ("installer", "exit_code"),
+    [("pip", 0), ("uv", 0), ("pip", 23)],
+)
+def test_partial_install_preflight_and_execution_order(
+    command_backed_partial_install: tuple[Path, list[str]],
     monkeypatch: pytest.MonkeyPatch,
     mock_subprocess_run: Mock,
     capsys: pytest.CaptureFixture[str],
     installer: str,
+    exit_code: int,
 ) -> None:
-    lock, args = partial_install
-    _write_partial_lock(lock, '{"linux-64": ["private-pkg"]}')
+    lock, args = command_backed_partial_install
     prefix = lock.parent / "target"
     interpreter = prefix / ("python.exe" if sys.platform == "win32" else "bin/python")
     interpreter.parent.mkdir(parents=True)
@@ -516,15 +539,16 @@ def test_partial_install_preflight_and_execution_order(
         "argv",
         [*args, "--editable", *(["--no-uv"] if installer == "pip" else [])],
     )
-    monkeypatch.delenv("PARTIAL_TOKEN", raising=False)
-    with pytest.raises(SystemExit) as exc:
-        main()
+    with monkeypatch.context() as missing:
+        missing.delenv("PARTIAL_AMBIENT")
+        with pytest.raises(SystemExit) as exc:
+            main()
     assert exc.value.code == 1
-    assert "PARTIAL_TOKEN" in capsys.readouterr().err
+    assert (
+        "Unresolved environment variable(s) PARTIAL_AMBIENT" in capsys.readouterr().err
+    )
     mock_subprocess_run.assert_not_called()
 
-    monkeypatch.setenv("PARTIAL_TOKEN", "fixture-token")
-    main()
     command = (
         [python, "-m", "pip", "install"]
         if installer == "pip"
@@ -537,13 +561,93 @@ def test_partial_install_preflight_and_execution_order(
         "target",
         *command,
         "--index-url",
-        "https://user:fixture-token@private.example/simple/",
+        "https://user:helper-secret@private.example/simple/helper-secret/ambient-secret/",
     ]
-    assert mock_subprocess_run.call_args_list == [
+    repair = [*run, "Private_Pkg[extra] ==2"]
+    local = [*run, "--no-deps", "-e", str(lock.parent)]
+    helper = ("get-test-token",)
+    mock_subprocess_run.side_effect = [
+        subprocess.CompletedProcess(create, 0),
+        subprocess.CompletedProcess(helper, 0, b"helper-secret\n"),
+        subprocess.CompletedProcess(repair, exit_code),
+        subprocess.CompletedProcess(local, 0),
+    ]
+    expected = [
         call(create, check=True),
-        call([*run, "Private_Pkg[extra] ==2"], check=True),
-        call([*run, "--no-deps", "-e", str(lock.parent)], check=True),
+        call(
+            helper,
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=60,
+            check=False,
+        ),
+        call(repair, check=False),
     ]
-    out = capsys.readouterr().out
-    assert "fixture-token" not in out
-    assert "***@private.example" in out
+    if exit_code:
+        with pytest.raises(subprocess.CalledProcessError) as install_error:
+            main()
+        assert install_error.value.returncode == exit_code
+        assert (
+            "https://***@private.example/simple/$PARTIAL_TOKEN/$PARTIAL_AMBIENT/"
+            in install_error.value.cmd
+        )
+    else:
+        main()
+        expected.append(call(local, check=False))
+    assert mock_subprocess_run.call_args_list == expected
+    out, err = capsys.readouterr()
+    assert "helper-secret" not in out + err
+    assert "ambient-secret" not in out + err
+    assert "***@private.example/simple/$PARTIAL_TOKEN/$PARTIAL_AMBIENT/" in out
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["dry-run", "no-env-commands", "complete", "missing-target", "invalid-lock"],
+)
+def test_lock_install_does_not_run_inactive_credential_commands(
+    command_backed_partial_install: tuple[Path, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    mock_subprocess_run: Mock,
+    capsys: pytest.CaptureFixture[str],
+    mode: str,
+) -> None:
+    lock, args = command_backed_partial_install
+    if mode == "complete":
+        lock.write_text("metadata: {}\npackage: []\n")
+    elif mode == "invalid-lock":
+        _write_partial_lock(lock, "not-json")
+    if mode == "missing-target":
+        args = args[:-2]
+    if mode in {"dry-run", "no-env-commands"}:
+        args = [*args, f"--{mode}"]
+    monkeypatch.setattr(sys, "argv", [*args, "--skip-local", "--no-uv"])
+
+    if mode in {"complete", "dry-run"}:
+        main()
+    else:
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == 1
+
+    out, err = capsys.readouterr()
+    if mode == "complete":
+        mock_subprocess_run.assert_called_once_with(
+            ["micromamba", "create", "-f", str(lock), "--yes", "--name", "target"],
+            check=True,
+        )
+        assert "Installing pip dependencies" not in out
+        assert not err
+        return
+    mock_subprocess_run.assert_not_called()
+    if mode == "dry-run":
+        assert "Installing pip dependencies" in out
+        assert "PARTIAL_TOKEN would be resolved by env_vars command(s)" in err
+    elif mode == "no-env-commands":
+        assert "Unresolved environment variable(s) PARTIAL_TOKEN" in err
+    elif mode == "missing-target":
+        assert "Please provide either `--conda-env-name` or `--conda-env-prefix`" in out
+    else:
+        assert "unidep.skipped_dependencies" in err

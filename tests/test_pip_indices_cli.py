@@ -2,18 +2,145 @@
 
 from __future__ import annotations
 
+import ntpath
 import os
+import subprocess
 import sys
 import textwrap
+from contextlib import nullcontext
 from pathlib import Path  # noqa: TC003
 from unittest.mock import MagicMock, patch
 
 import pytest
 import yaml
 
-from unidep._cli import main
+from unidep._cli import _install_command, main
 from unidep._conda_env import create_conda_env_specification
-from unidep._pip_indices import build_pip_index_arguments, prepare_pip_index_arguments
+from unidep._pip_indices import (
+    MissingPipIndexEnvironmentVariablesError,
+    build_pip_index_arguments,
+    prepare_pip_index_arguments,
+)
+
+
+def test_index_overrides_are_literal_and_keep_ambient_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    value = r"literal$OTHER\1"
+    template = "https://$TOKEN@example.test/${TOKEN}/${OTHER}/simple/"
+    monkeypatch.setenv("TOKEN", "ambient")
+    monkeypatch.setenv("OTHER", "fallback")
+
+    args = prepare_pip_index_arguments(
+        [template],
+        env_overrides={"TOKEN": value},
+    )
+    assert args.installer == [
+        "--index-url",
+        f"https://{value}@example.test/{value}/fallback/simple/",
+    ]
+    assert args.display == ["--index-url", template]
+
+
+def test_ambient_index_env_uses_platform_expansion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    template = "https://example.test/%UNIDEP_TEST_TOKEN%/simple/"
+    monkeypatch.setenv("UNIDEP_TEST_TOKEN", "ambient")
+    monkeypatch.setattr(os.path, "expandvars", ntpath.expandvars)
+    args = prepare_pip_index_arguments([template])
+    assert args.installer == ["--index-url", "https://example.test/ambient/simple/"]
+    assert args.display == ["--index-url", template]
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_missing_ambient_index_var_stops_conda_and_helper(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    dry_run: bool,  # noqa: FBT001
+) -> None:
+    req = tmp_path / "requirements.yaml"
+    req.write_text(
+        textwrap.dedent("""\
+        pip_indices:
+          - https://example.test/$HELPER_TOKEN/simple/
+          - https://other.test/$MISSING_AMBIENT/simple/
+        env_vars: {HELPER_TOKEN: {command: [refresh-index], refresh: always}}
+        dependencies: [numpy, {pip: private-package}]
+        """),
+    )
+    monkeypatch.delenv("HELPER_TOKEN", raising=False)
+    monkeypatch.delenv("MISSING_AMBIENT", raising=False)
+    result = subprocess.CompletedProcess(("refresh-index",), 0, b"synthetic\n")
+    expected = (
+        nullcontext()
+        if dry_run
+        else pytest.raises(
+            MissingPipIndexEnvironmentVariablesError,
+            match="MISSING_AMBIENT",
+        )
+    )
+    with (
+        patch("unidep._cli._maybe_exe", return_value="micromamba"),
+        patch("subprocess.run", return_value=result) as run,
+        expected,
+    ):
+        _install_command(
+            req,
+            conda_executable="micromamba",
+            conda_env_name=None,
+            conda_env_prefix=None,
+            conda_lock_file=None,
+            dry_run=dry_run,
+            editable=False,
+            skip_local=True,
+        )
+    run.assert_not_called()
+    if dry_run:
+        err = capsys.readouterr().err
+        assert (
+            "Unresolved environment variable(s) MISSING_AMBIENT in pip_indices" in err
+        )
+        assert "HELPER_TOKEN would be resolved by env_vars command(s)" in err
+
+
+def test_mixed_index_credentials_preserve_native_ambient_expansion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    req = tmp_path / "requirements.yaml"
+    req.write_text(
+        textwrap.dedent("""\
+        pip_indices:
+          - https://example.test/%AMBIENT%/$HELPER_TOKEN/${OTHER}/simple/
+          - https://other.test/%AMBIENT%/simple/
+        env_vars:
+          HELPER_TOKEN: {command: [refresh-index], refresh: always}
+          UNUSED_TOKEN: {command: [must-not-run], refresh: always}
+        dependencies: [{pip: private-package}]
+        """),
+    )
+    monkeypatch.setenv("AMBIENT", "native-value")
+    monkeypatch.setenv("OTHER", "other-value")
+    monkeypatch.setattr(os.path, "expandvars", ntpath.expandvars)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["unidep", "install", str(req), "--skip-conda", "--skip-local", "--no-uv"],
+    )
+    value = r"literal%AMBIENT%$OTHER\1"
+    result = subprocess.CompletedProcess(("refresh-index",), 0, value.encode())
+    with patch("subprocess.run", return_value=result) as run:
+        main()
+    helper, installer = [call.args[0] for call in run.call_args_list]
+    assert helper == ("refresh-index",)
+    assert installer[installer.index("--index-url") : -1] == [
+        "--index-url",
+        f"https://example.test/native-value/{value}/other-value/simple/",
+        "--extra-index-url",
+        "https://other.test/native-value/simple/",
+    ]
 
 
 class TestBuildPipIndexArguments:
@@ -484,13 +611,17 @@ dependencies:
 class TestPipIndicesIntegration:
     """Integration tests for pip_indices throughout the workflow."""
 
-    def test_install_all_reports_missing_env_var_without_traceback(
+    @pytest.mark.parametrize("command", ["install", "install-all"])
+    @pytest.mark.parametrize("opt_out", [False, True])
+    def test_install_reports_env_errors_without_traceback(
         self,
+        command: str,
+        opt_out: bool,  # noqa: FBT001
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        """Test missing pip_indices env vars produce a clean CLI error."""
+        """Report missing variables and failed resolver commands without tracebacks."""
         project = tmp_path / "project"
         project.mkdir()
         (project / "requirements.yaml").write_text(
@@ -498,6 +629,9 @@ class TestPipIndicesIntegration:
                 """\
                 pip_indices:
                   - https://${PRIVATE_INDEX_TOKEN}@private.example/simple/
+                env_vars:
+                  PRIVATE_INDEX_TOKEN:
+                    command: [nonexistent-unidep-test-env-resolver]
                 dependencies:
                   - pip: private-package
                 """,
@@ -509,13 +643,15 @@ class TestPipIndicesIntegration:
             "argv",
             [
                 "unidep",
-                "install-all",
-                "--directory",
-                str(tmp_path),
-                "--depth",
-                "1",
+                command,
+                *(
+                    ["--directory", str(tmp_path), "--depth", "1"]
+                    if command == "install-all"
+                    else [str(project)]
+                ),
                 "--skip-conda",
                 "--skip-local",
+                *(["--no-env-commands"] if opt_out else []),
             ],
         )
 
@@ -524,11 +660,12 @@ class TestPipIndicesIntegration:
 
         captured = capsys.readouterr()
         assert excinfo.value.code == 1
+        (error,) = captured.err.splitlines()
+        assert "PRIVATE_INDEX_TOKEN" in error
         assert (
-            "Unresolved environment variable(s) PRIVATE_INDEX_TOKEN in pip_indices"
-            in captured.err
-        )
-        assert "Traceback" not in captured.err
+            "Unresolved environment variable" if opt_out else "was not found"
+        ) in error
+        assert "nonexistent-unidep-test-env-resolver" not in error
 
     def test_full_workflow_with_indices(self, tmp_path: Path) -> None:
         """Test complete workflow from parsing to environment generation."""

@@ -179,7 +179,8 @@ def test_install_command_prints_phase_before_command_when_running_pip(
         ),
     )
 
-    with patch("unidep._cli.subprocess.run"):
+    with patch("unidep._cli.subprocess.run") as run:
+        run.return_value = subprocess.CompletedProcess([], 0)
         _install_command(
             project,
             conda_executable="micromamba",
@@ -2230,6 +2231,7 @@ def test_install_uses_python_from_existing_prefix(
     python.parent.mkdir(parents=True)
     python.touch()
     with patch("subprocess.run") as run:
+        run.return_value = subprocess.CompletedProcess([], 0)
         _install_command(
             req,
             conda_executable="conda",
@@ -2253,7 +2255,7 @@ def test_install_uses_python_from_existing_prefix(
             "install",
             "example-pip",
         ],
-        check=True,
+        check=False,
     )
     assert "All dependencies installed successfully" in capsys.readouterr().out
 
@@ -2361,12 +2363,13 @@ def test_cli_checks_conda_prefix_only_for_real_conda_installs(
         ["unidep", command, "--skip-local", "--no-uv", *flags, *project_arg],
     )
     if flag:
-        with patch("subprocess.run") as run:
+        result: subprocess.CompletedProcess[bytes] = subprocess.CompletedProcess([], 0)
+        with patch("subprocess.run", return_value=result) as run:
             main()
         if flag == "--skip-conda":
             run.assert_called_once_with(
                 [sys.executable, "-m", "pip", "install", "example-pip"],
-                check=True,
+                check=False,
             )
         else:
             run.assert_not_called()

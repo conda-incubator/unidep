@@ -15,7 +15,7 @@ from unidep._dependencies_parsing import (
     DependencyEntry,
     _add_dependencies,
     _parse_overwrite_pins,
-    _parse_requirements_internal,
+    _parse_requirements_with_env_vars,
     _try_parse_local_dependency_requirement_file,
 )
 from unidep._dependency_selection import (
@@ -176,7 +176,7 @@ def get_python_dependencies(
     local_dependencies: dict[str | None, list[LocalDependency]] = {}
     overrides: dict[Path, LocalDependency] = {}
     identifiers = count()
-    requirements = _parse_requirements_internal(
+    requirements, _ = _parse_requirements_with_env_vars(
         p.path,
         ignore_pins=ignore_pins,
         overwrite_pins=overwrite_pins,
@@ -203,7 +203,7 @@ def get_python_dependencies(
         if platforms:
             group_platforms = platforms
         if includes:
-            included = _parse_requirements_internal(
+            included, _ = _parse_requirements_with_env_vars(
                 *includes,
                 ignore_pins=ignore_pins,
                 overwrite_pins=overwrite_pins,

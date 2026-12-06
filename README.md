@@ -56,6 +56,7 @@ Try it now and streamline your development process!
   - [Custom Pip Index URLs](#custom-pip-index-urls)
     - [How It Works](#how-it-works-1)
     - [Example Usage](#example-usage)
+    - [Resolve credentials at install time](#resolve-credentials-at-install-time)
     - [Generated Output](#generated-output)
   - [`[project.dependencies]` in `pyproject.toml` handling](#projectdependencies-in-pyprojecttoml-handling)
 - [:jigsaw: Build System Integration](#jigsaw-build-system-integration)
@@ -171,6 +172,7 @@ Both files contain the following keys:
 - **optional_dependencies** (Optional): Dictionary with lists of optional dependencies.
 - **platforms** (Optional): List of platforms that are supported (used in `conda-lock`).
 - **pip_indices** (Optional): List of custom pip index URLs for private or alternative package repositories.
+- **env_vars** (Optional): Install-time commands to resolve environment variable placeholders in `pip_indices`.
 - **requires_unidep** (Optional): Version specifier for the `unidep` version required to parse the file.
 
 You can use hyphens (`-`) instead of underscores (`_`) in top-level keys (e.g., `optional-dependencies`), and unknown top-level keys raise an error.
@@ -407,7 +409,7 @@ When `pip_indices` is specified for `unidep install` (using pip or uv):
 
 1. **First index replaces the default**: UniDep passes the first URL as `--index-url`. List `https://pypi.org/simple/` explicitly if you still want PyPI available.
 2. **Subsequent indices are extra**: UniDep passes each remaining URL as `--extra-index-url`.
-3. **Environment variable validation**: Variables like `${PRIVATE_REPO_TOKEN}` are validated before invoking installers. Installer command arguments receive expanded values; generated environment files preserve the `${VAR}` placeholders so secrets are not written to disk.
+3. **Environment variable validation**: Placeholders such as `$PRIVATE_REPO_TOKEN` and `${PRIVATE_REPO_TOKEN}` are validated before invoking installers. Only installer arguments receive expanded values; generated environment files preserve placeholders.
 4. **Automatic deduplication**: Duplicate URLs are automatically removed while preserving order
 
 `pip` considers candidates from all configured indices together, without index priority. `uv` defaults to `first-index`: it checks `--extra-index-url` entries before `--index-url` and considers candidates only from the first index that contains the package. Set `UV_INDEX_STRATEGY` if you need different behavior.
@@ -432,6 +434,38 @@ pip_indices = [
     "https://download.pytorch.org/whl/cpu",  # Extra index; uv checks it first
 ]
 ```
+
+#### Resolve credentials at install time
+
+Use `env_vars` to fetch short-lived credentials for `pip_indices` during `unidep install` or `unidep install-all`:
+
+```yaml
+# requirements.yaml
+pip_indices: https://token:${PRIVATE_REPO_TOKEN}@private.example.com/simple/
+env_vars:
+  PRIVATE_REPO_TOKEN:
+    command: [my-token-helper, --repository, private]
+    refresh: always
+```
+
+```toml
+# pyproject.toml
+[tool.unidep]
+pip_indices = ["https://token:${PRIVATE_REPO_TOKEN}@private.example.com/simple/"]
+
+[tool.unidep.env_vars.PRIVATE_REPO_TOKEN]
+command = ["my-token-helper", "--repository", "private"]
+refresh = "always"
+```
+
+`$VAR` and `${VAR}` select a configured helper on every platform. Windows `%VAR%` expands from the ambient environment only and never triggers a helper, even with `refresh: always`.
+
+The default `refresh: missing` uses an existing environment variable, even if it is empty. `refresh: always` runs the command even when the variable is set. UniDep runs at most one command per referenced variable per install, without a shell, in the caller's working directory (not the requirements file's directory). Include the `.cmd` or `.bat` extension explicitly for Windows wrappers. The command must emit one non-empty line of UTF-8 to stdout within 60 seconds. UniDep suppresses helper stderr to protect secrets; run the command manually to debug a failure. If multiple files define the same variable, their command and refresh policy must agree.
+
+Resolved values are used only for pip index arguments; they are not exported to the environment or written to generated files. UniDep redacts its own displayed commands and installer exception arguments. It does not filter pip/uv subprocess stdout or stderr, including when pip/uv runs through `conda run`. Credential commands do not run for `--dry-run` or for non-install commands such as `merge`, `conda-lock`, `pixi`, `pip`, `conda`, and `pip-compile`.
+
+> [!WARNING]
+> Installing can execute commands from any selected requirements file, including discovered or transitive files, with your user permissions. Review those files before installing, or pass `--no-env-commands` to `install` or `install-all` to use only existing environment variables for these placeholders. This flag does not disable package build scripts.
 
 #### Generated Output
 
@@ -872,7 +906,7 @@ usage: unidep install [-h] [-v] [-e] [--skip-local] [--skip-pip]
                       [--no-dependencies]
                       [--conda-executable {conda,mamba,micromamba}]
                       [-n CONDA_ENV_NAME | -p CONDA_ENV_PREFIX] [--dry-run]
-                      [--ignore-pin IGNORE_PIN]
+                      [--no-env-commands] [--ignore-pin IGNORE_PIN]
                       [--overwrite-pin OVERWRITE_PIN] [-f CONDA_LOCK_FILE]
                       [--no-uv]
                       files [files ...]
@@ -926,6 +960,8 @@ options:
                         currently active environment path is used, unless
                         `--conda-env-name` is provided
   --dry-run, --dry      Only print the commands that would be run
+  --no-env-commands     Do not run configured commands for pip index
+                        credentials
   --ignore-pin IGNORE_PIN
                         Ignore the version pin for a specific package, e.g.,
                         `--ignore-pin numpy`. This option can be repeated to
@@ -965,7 +1001,8 @@ usage: unidep install-all [-h] [-d DIRECTORY] [--depth DEPTH] [-v] [-e]
                           [--no-dependencies]
                           [--conda-executable {conda,mamba,micromamba}]
                           [-n CONDA_ENV_NAME | -p CONDA_ENV_PREFIX]
-                          [--dry-run] [--ignore-pin IGNORE_PIN]
+                          [--dry-run] [--no-env-commands]
+                          [--ignore-pin IGNORE_PIN]
                           [--overwrite-pin OVERWRITE_PIN] [-f CONDA_LOCK_FILE]
                           [--no-uv]
 
@@ -1016,6 +1053,8 @@ options:
                         currently active environment path is used, unless
                         `--conda-env-name` is provided
   --dry-run, --dry      Only print the commands that would be run
+  --no-env-commands     Do not run configured commands for pip index
+                        credentials
   --ignore-pin IGNORE_PIN
                         Ignore the version pin for a specific package, e.g.,
                         `--ignore-pin numpy`. This option can be repeated to
@@ -1049,7 +1088,7 @@ unidep install . -f conda-lock.yml -n myenv
 # Or: unidep install-all -f conda-lock.yml -n myenv
 ```
 
-UniDep installs the lock first, then installs omitted pip requirements from the active source files and requested extras. Keep those files available and set any credentials referenced by `pip_indices` at install time. You can defer those credentials at lock time only if no pip roots remain for the solver. Repair uses standard pip/uv resolution, which can also change dependency versions in the environment, so a partial lock is less reproducible than a complete lock.
+UniDep installs the lock first, then installs omitted pip requirements from the active source files and requested extras. Keep those files available and provide the credentials referenced by `pip_indices` through environment variables or [install-time `env_vars` commands](#resolve-credentials-at-install-time). You can defer those credentials at lock time only if no pip roots remain for the solver. Repair uses standard pip/uv resolution, which can also change dependency versions in the environment, so a partial lock is less reproducible than a complete lock.
 
 Skipping a dependency declared for both Conda and pip does not change which manager is selected at install time: if Conda wins, the dependency is still treated as Conda. Use a `pip:`-only declaration to ensure pip repair.
 
@@ -1164,11 +1203,19 @@ pixi run <cmd>
 - PyPI deps in `[pypi-dependencies]`
 - Selector/platform-specific deps in `[target.<platform>.dependencies]` and/or `[target.<platform>.pypi-dependencies]`
 - Optional dependency groups as Pixi features (`[feature.<group>.*]`)
-- Local installable projects as editable path deps:
+- Local installable projects as editable path deps with matching overrides (requires Pixi >= 0.50.0):
   ```toml
   [pypi-dependencies]
   my_pkg = { path = "./relative/path", editable = true }
+
+  [pypi-options.dependency-overrides]
+  my-pkg = { path = "./relative/path", editable = true }
   ```
+
+The override follows the editable dependency's root or feature scope, so transitive references can resolve to the local checkout.
+If a consumer's package metadata pins a version incompatible with the checkout, `pixi install --locked` requires Pixi >= 0.54.0.
+UniDep carries explicitly requested extras into each environment's overrides. Since Pixi overrides apply to all platforms in a feature, UniDep leaves out the override if those extras differ by platform or the editable isn't active on every platform.
+uv replaces matched requirements with the override. Extras requested only in transitive package metadata aren't visible to UniDep; declare them directly with `pip: pkg[extra]` or `local_dependencies: ["../pkg[extra]"]` to preserve them.
 
 In monorepo mode (multiple input files), UniDep builds feature sections per discovered project and composes environments from those features.
 
