@@ -426,9 +426,8 @@ pip_indices:
 # pyproject.toml
 [tool.unidep]
 pip_indices = [
-    "https://download.pytorch.org/whl/cpu",  # Primary index: PyTorch CPU-only builds
-    "https://token:${PRIVATE_REPO_TOKEN}@private.example.com/simple/",  # Extra private index
-    "https://pypi.org/simple/",  # Extra index: keep PyPI available
+    "https://pypi.org/simple/",  # Primary index; uv uses it as a fallback
+    "https://download.pytorch.org/whl/cpu",  # Extra index; uv checks it first
 ]
 ```
 
@@ -1393,12 +1392,9 @@ usage: unidep pip [-h] [-f FILE] [-v]
                   [--separator SEPARATOR]
 
 Get the pip requirements for the current platform only. Example usage: `unidep
-pip --file folder1 --file folder2/requirements.yaml --separator ' ' --platform
-linux-64` to extract all the pip dependencies specific to the linux-64
-platform. Note that the `--file` argument can be used multiple times to
-specify multiple `requirements.yaml` or `pyproject.toml` files and that --file
-can also be a folder that contains a `requirements.yaml` or `pyproject.toml`
-file.
+pip --file folder1 --separator ' ' --platform linux-64` to extract pip
+dependencies specific to the linux-64 platform. `--file` can be a file or a
+folder that contains a `requirements.yaml` or `pyproject.toml` file.
 
 options:
   -h, --help            show this help message and exit
@@ -1454,12 +1450,10 @@ usage: unidep conda [-h] [-f FILE] [-v]
                     [--separator SEPARATOR]
 
 Get the conda requirements for the current platform only. Example usage:
-`unidep conda --file folder1 --file folder2/requirements.yaml --separator ' '
---platform linux-64` to extract all the conda dependencies specific to the
-linux-64 platform. Note that the `--file` argument can be used multiple times
-to specify multiple `requirements.yaml` or `pyproject.toml` files and that
---file can also be a folder that contains a `requirements.yaml` or
-`pyproject.toml` file.
+`unidep conda --file folder1 --separator ' ' --platform linux-64` to extract
+conda dependencies specific to the linux-64 platform. `--file` can be a file
+or a folder that contains a `requirements.yaml` or `pyproject.toml` file.
+Repeat `--file` for multiple files or `--platform` for multiple platforms.
 
 options:
   -h, --help            show this help message and exit

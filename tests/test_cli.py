@@ -2045,6 +2045,28 @@ def test_maybe_conda_run_uses_python_prefix_for_active_environment(
     ]
 
 
+@pytest.mark.parametrize("prefix_kind", ["root", "managed", "foreign"])
+def test_maybe_conda_run_with_mamba_root_only(
+    prefix_kind: str,
+    conda_cli: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "mamba-root"
+    prefix = root if prefix_kind == "root" else tmp_path / "other-prefix"
+    if prefix_kind == "managed":
+        (prefix / "conda-meta").mkdir(parents=True)
+    exe = prefix / ("python.exe" if os.name == "nt" else "bin/python")
+    monkeypatch.setattr(sys, "executable", str(exe))
+    monkeypatch.delenv("CONDA_PREFIX", raising=False)
+    monkeypatch.setenv("MAMBA_ROOT_PREFIX", str(root))
+
+    expected = (
+        [] if prefix_kind == "foreign" else [conda_cli, "run", "--prefix", str(prefix)]
+    )
+    assert _maybe_conda_run("conda", None, None) == expected
+
+
 @pytest.fixture
 def conda_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
     """Make executable discovery deterministic without running Conda."""
@@ -2239,19 +2261,35 @@ def test_install_reports_missing_target_python(
 def test_cli_checks_conda_prefix_only_for_real_conda_installs(
     command: str,
     flag: str | None,
+    conda_cli: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     req = tmp_path / "requirements.yaml"
-    req.write_text("dependencies: []\n")
+    req.write_text("dependencies:\n  - pip: example-pip\n")
     monkeypatch.setenv("CONDA_PREFIX", str(tmp_path / "other-conda-prefix"))
     project_arg = [str(req)] if command == "install" else ["--directory", str(tmp_path)]
     flags = [flag] if flag else []
-    monkeypatch.setattr(sys, "argv", ["unidep", command, *flags, *project_arg])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["unidep", command, "--skip-local", "--no-uv", *flags, *project_arg],
+    )
     if flag:
-        main()
-        assert not capsys.readouterr().err
+        with patch("subprocess.run") as run:
+            main()
+        if flag == "--skip-conda":
+            run.assert_called_once_with(
+                [sys.executable, "-m", "pip", "install", "example-pip"],
+                check=True,
+            )
+        else:
+            run.assert_not_called()
+        captured = capsys.readouterr()
+        assert "Installing pip dependencies" in captured.out
+        assert conda_cli not in captured.out.split("Installing pip dependencies", 1)[1]
+        assert not captured.err
     else:
         with (
             pytest.warns(UserWarning, match="not in the active Conda environment"),
@@ -2307,7 +2345,9 @@ def test_conda_formats_multiplatform_selectors(
     ]
 
 
-def test_pip_compile_requires_extra_flag_separator(
+@pytest.mark.parametrize("command", ["pip-compile", "conda-lock"])
+def test_cli_requires_extra_flag_separator(
+    command: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -2316,13 +2356,17 @@ def test_pip_compile_requires_extra_flag_separator(
     monkeypatch.setattr(
         sys,
         "argv",
-        ["unidep", "pip-compile", "--directory", str(tmp_path), "stray"],
+        ["unidep", command, "--directory", str(tmp_path), "stray"],
     )
     with pytest.raises(SystemExit) as exc:
         main()
     assert exc.value.code == 1
-    assert "Separate extra flags with `--`" in capsys.readouterr().err
+    assert (
+        f"Separate extra flags with `--` for `unidep {command}`."
+        in capsys.readouterr().err
+    )
     assert not (tmp_path / "requirements.in").exists()
+    assert not (tmp_path / "tmp.environment.yaml").exists()
 
 
 def test_unidep_merge_cli_optional_dependencies(tmp_path: Path) -> None:

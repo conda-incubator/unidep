@@ -1531,11 +1531,18 @@ def _maybe_conda_run(
     if not conda_executable:  # None or empty string
         return []
     if conda_env_name is None and conda_env_prefix is None:
-        if not os.getenv("CONDA_PREFIX") and not os.getenv("MAMBA_ROOT_PREFIX"):
-            # Conda/mamba/micromamba might be installed but not in PATH
-            return []
         exe = Path(sys.executable)
         conda_prefix = exe.parent if os.name == "nt" else exe.parent.parent
+        if active_prefix := os.getenv("CONDA_PREFIX"):
+            in_conda_env = conda_prefix.resolve() == Path(active_prefix).resolve()
+        elif mamba_root := os.getenv("MAMBA_ROOT_PREFIX"):
+            in_conda_env = (
+                conda_prefix / "conda-meta"
+            ).is_dir() or conda_prefix.resolve() == Path(mamba_root).resolve()
+        else:
+            in_conda_env = False
+        if not in_conda_env:
+            return []
         env_args = ["--prefix", str(conda_prefix)]
     elif conda_env_name:
         env_args = ["--name", conda_env_name]

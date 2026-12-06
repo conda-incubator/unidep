@@ -258,3 +258,27 @@ dependencies:
 def test_embedded_url_credentials_are_redacted(argument: str, expected: str) -> None:
     assert format_command_for_display(["install", argument]) == f"install {expected}"
     assert redact_command_for_exception(["install", argument]) == ["install", expected]
+
+
+@pytest.mark.parametrize("scheme", ["https", "git+https"])
+@pytest.mark.parametrize("whitespace", [" ", "\t"])
+def test_standalone_url_masks_whitespace_in_password(
+    scheme: str,
+    whitespace: str,
+) -> None:
+    url = f"{scheme}://user:synthetic{whitespace}pass@repo.example/simple/?token=abc"
+    expected = f"{scheme}://***@repo.example/simple/?token=***"
+    command = ["pip", "install", "--index-url", url]
+    assert format_command_for_display(command) == f"pip install --index-url {expected}"
+    assert redact_command_for_exception(command) == [*command[:-1], expected]
+
+
+def test_redact_command_for_exception_scans_urls_in_command_string() -> None:
+    command = (
+        "https://user:first@repo.example/simple/?download=yes\t"
+        "git+https://user:second@repo.example/repo.git?token=abc"
+    )
+    assert redact_command_for_exception(command) == (
+        "https://***@repo.example/simple/?download=yes\t"
+        "git+https://***@repo.example/repo.git?token=***"
+    )

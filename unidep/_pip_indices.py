@@ -6,7 +6,7 @@ import os
 import re
 import sys
 from typing import TYPE_CHECKING
-from urllib.parse import unquote_plus
+from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -19,6 +19,10 @@ _ENV_VAR_PATTERN = re.compile(
 
 _HTTP_URL_PATTERN = re.compile(
     r"((?:git\+)?https?://)([^/?#\s]+)([^#\s]*)",
+    re.IGNORECASE,
+)
+_STANDALONE_USERINFO_URL = re.compile(
+    r"((?:git\+)?https?://)[^/?#]+@([^@/?#\s]+(?:[/?#]\S*)?)",
     re.IGNORECASE,
 )
 _SENSITIVE_QUERY_PARAMS = {
@@ -116,6 +120,28 @@ def _redact_url_credentials(value: str) -> str:
             if equals and unquote_plus(key).lower() in _SENSITIVE_QUERY_PARAMS:
                 query_parts[i] = f"{key}=***"
         return f"{scheme}{authority}{path}{question}{'&'.join(query_parts)}"
+
+    # A standalone URL may contain whitespace in its userinfo. Recognize it
+    # before scanning embedded URLs so whitespace between command args still works.
+    standalone = _STANDALONE_USERINFO_URL.fullmatch(value)
+    if standalone is not None:
+        try:
+            parsed = urlsplit(value)
+        except ValueError:
+            # A malformed host need not prevent redacting the preceding userinfo.
+            scheme, destination = standalone.groups()
+            value = f"{scheme}***@{destination}"
+        else:
+            _, _, host = parsed.netloc.rpartition("@")
+            value = urlunsplit(
+                (
+                    parsed.scheme,
+                    f"***@{host}",
+                    parsed.path,
+                    parsed.query,
+                    parsed.fragment,
+                ),
+            )
 
     return _HTTP_URL_PATTERN.sub(redact_url, value)
 
