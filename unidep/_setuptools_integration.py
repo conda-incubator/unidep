@@ -23,6 +23,7 @@ from unidep._dependency_selection import (
     select_pip_requirements,
 )
 from unidep.utils import (
+    _DIRECT_PIP_REFERENCE,
     build_pep508_environment_marker,
     format_pip_requirement,
     is_pip_installable,
@@ -115,6 +116,7 @@ def _build_local_requirements(
         if dep.use != "local":
             continue
         if include_local_dependencies:
+            matched_local = False
             local_path, extras = split_path_and_extras(dep.local)
             target = (base_dir / local_path).resolve()
             if target.exists():
@@ -126,7 +128,7 @@ def _build_local_requirements(
                     if extras:
                         name = f"{name}[{','.join(extras)}]"
                     direct.append(f"{name} @ {_path_to_file_uri(target)}")
-                    continue
+                    matched_local = True
             if (
                 resolve_includes
                 and (
@@ -138,9 +140,15 @@ def _build_local_requirements(
                 is not None
             ):
                 includes.append(include.path_with_extras)
+                matched_local = True
+            if matched_local:
                 continue
         if dep.pypi:
-            fallbacks.append({"pip": dep.pypi})
+            if _DIRECT_PIP_REFERENCE.match(dep.pypi):
+                # Pip can resolve a direct URL together with numeric constraints.
+                direct.append(dep.pypi)
+            else:
+                fallbacks.append({"pip": dep.pypi})
     return direct, fallbacks, includes
 
 

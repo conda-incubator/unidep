@@ -172,7 +172,6 @@ def test_deps_exports_portable_markers_and_keeps_local_paths_in_extras(
     (child / "setup.py").write_text(
         "from setuptools import setup\nsetup(name='child')\n",
     )
-    (child / "requirements.yaml").write_text("dependencies: [child-base]\n")
     root.write_text(
         textwrap.dedent("""\
         platforms: [linux-64, osx-arm64]
@@ -307,6 +306,38 @@ def test_optional_requirements_file_contributes_to_its_own_extra(
     deps = get_python_dependencies(root, include_local_dependencies=True)
     assert deps.dependencies == ["numpy"]
     assert deps.extras == {"dev": ["pytest", "ruff"]}
+
+
+def test_optional_installable_project_exports_reference_and_managed_requirements(
+    tmp_path: Path,
+) -> None:
+    child = tmp_path / "child"
+    child.mkdir()
+    (child / "setup.py").write_text(
+        "from setuptools import setup\nsetup(name='child')\n",
+    )
+    (child / "requirements.yaml").write_text("dependencies: [helper-runtime]\n")
+    root = tmp_path / "requirements.yaml"
+    root.write_text(
+        "dependencies: [base]\n"
+        "optional_dependencies: {dev: [{local: ./child, pypi: child>=2}]}\n",
+    )
+
+    deps = get_python_dependencies(root, include_local_dependencies=True)
+    assert deps.dependencies == ["base"]
+    assert deps.extras == {"dev": ["helper-runtime", f"child @ {child.as_uri()}"]}
+
+
+def test_direct_url_fallback_is_exported_alongside_numeric_pin(tmp_path: Path) -> None:
+    fallback = "foo @ https://packages.example.org/foo-2.0-py3-none-any.whl"
+    root = tmp_path / "requirements.yaml"
+    root.write_text(
+        "dependencies: [{pip: foo>=2}]\n"
+        f"local_dependencies: [{{local: ./missing, pypi: '{fallback}'}}]\n",
+    )
+
+    deps = get_python_dependencies(root, include_local_dependencies=True)
+    assert deps.dependencies == ["foo >=2", fallback]
 
 
 @pytest.mark.parametrize(
