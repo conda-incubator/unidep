@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
 from ruamel.yaml import YAML
@@ -10,10 +10,11 @@ from ruamel.yaml import YAML
 from unidep._dependencies_parsing import (
     _is_empty_git_submodule,
     _load,
-    _move_local_optional_dependencies_to_local_dependencies,
     parse_requirements,
 )
-from unidep.utils import PathWithExtras
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def test_cached_data_remains_unchanged(
@@ -218,17 +219,3 @@ def test_rejects_unknown_config_key(
     path.write_text(content)
     with pytest.raises(ValueError, match=message):
         parse_requirements(path)
-
-
-def test_pixi_promotes_local_paths_in_selected_groups() -> None:
-    data = {
-        "optional_dependencies": {"dev": ["pytest", "../helpers"], "docs": ["../site"]},
-    }
-    _move_local_optional_dependencies_to_local_dependencies(
-        data=data,
-        path_with_extras=PathWithExtras(Path("requirements.yaml"), ["*"]),
-    )
-    assert data == {
-        "local_dependencies": ["../helpers", "../site"],
-        "optional_dependencies": {"dev": ["pytest"]},
-    }

@@ -108,7 +108,7 @@ def _maybe_new_spec_with_combined_pinnings(
     if len(pinned_specs) > 1:
         first = pinned_specs[0]
         pins = [m.pin for m in pinned_specs]
-        pin = combine_version_pinnings(pins, name=first.name)  # type: ignore[arg-type]
+        pin = combine_version_pinnings(pins, name=first.name, which=first.which)  # type: ignore[arg-type]
         return Spec(
             name=first.name,
             which=first.which,
@@ -263,7 +263,19 @@ def _split_pinnings(pinnings: list[str]) -> list[str]:
     return [_pin.lstrip().rstrip() for pin in pinnings for _pin in pin.split(",")]
 
 
-def combine_version_pinnings(pinnings: list[str], *, name: str | None = None) -> str:
+def _equality_pinnings_are_compatible(pinnings: list[str], which: CondaPip) -> bool:
+    if which == "pip":
+        return len({_parse_pinning(pin)[1] for pin in pinnings}) == 1
+    narrowest = max(pinnings, key=len)
+    return all(pin == narrowest or narrowest.startswith(f"{pin}.") for pin in pinnings)
+
+
+def combine_version_pinnings(
+    pinnings: list[str],
+    *,
+    name: str | None = None,
+    which: CondaPip = "conda",
+) -> str:
     """Combines a list of version pinnings into a single string."""
     pinnings = [p for p in pinnings if p != ""]
     pinnings = _split_pinnings(pinnings)
@@ -286,15 +298,20 @@ def combine_version_pinnings(pinnings: list[str], *, name: str | None = None) ->
 
     valid_pinnings = _deduplicate([p.replace(" ", "") for p in pinnings])
     exact_pinnings = [p for p in valid_pinnings if p.startswith("=")]
-    if len({_parse_pinning(pin)[1] for pin in exact_pinnings}) > 1:
+    if len(exact_pinnings) > 1 and not _equality_pinnings_are_compatible(
+        exact_pinnings,
+        which,
+    ):
         pinnings_str = ", ".join(exact_pinnings)
         msg = f"Multiple exact version pinnings found: {pinnings_str} for `{name}`"
         raise VersionConflictError(msg)
 
     err_msg = f"Contradictory version pinnings found for `{name}`"
 
-    if exact_pinnings:
-        exact_pin = exact_pinnings[0]
+    # Conda '=' is a prefix, not an exact version. Leave it intersected with
+    # the other constraints so neither a narrower prefix nor an exclusion is lost.
+    if exact_pinnings and which == "pip":
+        exact_pin = min(exact_pinnings)
         exact_version = version.parse(exact_pin[1:])
         for other_pin in valid_pinnings:
             if not other_pin.startswith("="):

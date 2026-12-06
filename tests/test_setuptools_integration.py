@@ -9,10 +9,12 @@ from unittest.mock import patch
 import pytest
 from setuptools import Distribution
 
+from unidep._cli import _pip_subcommand
 from unidep._setuptools_integration import (
     _deps,
     _setuptools_finalizer,
     filter_python_dependencies,
+    get_python_dependencies,
 )
 from unidep.utils import (
     package_name_from_path,
@@ -175,6 +177,7 @@ def test_deps_exports_portable_markers_and_keeps_local_paths_in_extras(
         optional_dependencies:
           local: [./child]
           fallback: [{local: ./child, pypi: child>=2}]
+          remote: [{local: ./child, pypi: child>=2, use: pypi}]
         """),
     )
     monkeypatch.setenv("UNIDEP_SKIP_LOCAL_DEPS", skip)
@@ -189,10 +192,15 @@ def test_deps_exports_portable_markers_and_keeps_local_paths_in_extras(
         assert deps.extras == {
             "local": [f"child @ {child.as_uri()}"],
             "fallback": [f"child @ {child.as_uri()}"],
+            "remote": ["child >=2"],
         }
         assert not capsys.readouterr().out
     else:
-        assert deps.extras == {"local": [], "fallback": ["child>=2"]}
+        assert deps.extras == {
+            "local": [],
+            "fallback": ["child>=2"],
+            "remote": ["child >=2"],
+        }
         assert "Parsing" in capsys.readouterr().out
 
 
@@ -251,3 +259,46 @@ def test_hatch_metadata_hook_uses_project_root(tmp_path: Path) -> None:
     static = {"dependencies": ["black"]}
     hook.update(static)
     assert static["dependencies"] == ["black"]
+
+
+def test_pip_export_keeps_a_group_when_its_only_dependency_is_skipped(
+    tmp_path: Path,
+) -> None:
+    requirements = tmp_path / "requirements.yaml"
+    requirements.write_text(
+        "dependencies: [numpy]\noptional_dependencies: {test: [pytest]}\n",
+    )
+    assert get_python_dependencies(
+        requirements,
+        skip_dependencies=["pytest"],
+    ).extras == {"test": []}
+    assert (
+        _pip_subcommand(
+            file=[Path(f"{requirements}[test]")],
+            platforms=["linux-64"],
+            verbose=False,
+            ignore_pins=None,
+            skip_dependencies=["pytest"],
+            overwrite_pins=None,
+            separator="\n",
+        )
+        == "numpy"
+    )
+
+
+def test_optional_requirements_file_contributes_to_its_own_extra(
+    tmp_path: Path,
+) -> None:
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "requirements.yaml").write_text(
+        "dependencies: [pytest]\noptional_dependencies: {style: [ruff]}\n",
+    )
+    root = tmp_path / "requirements.yaml"
+    root.write_text(
+        "dependencies: [numpy]\n"
+        "optional_dependencies: {dev: ['./shared/requirements.yaml[style]']}\n",
+    )
+    deps = get_python_dependencies(root, include_local_dependencies=True)
+    assert deps.dependencies == ["numpy"]
+    assert deps.extras == {"dev": ["pytest", "ruff"]}

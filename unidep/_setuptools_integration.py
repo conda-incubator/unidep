@@ -18,6 +18,7 @@ from unidep._dependencies_parsing import (
     _load,
     _optional_local_dependencies,
     _parse_overwrite_pins,
+    _try_parse_local_dependency_requirement_file,
     get_local_dependencies,
     parse_requirements,
 )
@@ -108,14 +109,15 @@ def _build_local_requirements(
     base_dir: Path,
     *,
     include_local_dependencies: bool,
-    explicit_pypi_already_parsed: bool = False,
-) -> tuple[list[str], list[dict[str, str]]]:
+    resolve_includes: bool = False,
+) -> tuple[list[str], list[dict[str, str]], list[Path]]:
     direct: list[str] = []
     fallbacks: list[dict[str, str]] = []
+    includes: list[Path] = []
     for dep in local_dependencies:
-        if dep.use == "skip" or (dep.use == "pypi" and explicit_pypi_already_parsed):
+        if dep.use != "local":
             continue
-        if include_local_dependencies and dep.use == "local":
+        if include_local_dependencies:
             local_path, extras = split_path_and_extras(dep.local)
             target = (base_dir / local_path).resolve()
             if target.exists():
@@ -128,9 +130,21 @@ def _build_local_requirements(
                         name = f"{name}[{','.join(extras)}]"
                     direct.append(f"{name} @ {_path_to_file_uri(target)}")
                     continue
+            if (
+                resolve_includes
+                and (
+                    include := _try_parse_local_dependency_requirement_file(
+                        base_dir=base_dir,
+                        local_dependency=dep.local,
+                    )
+                )
+                is not None
+            ):
+                includes.append(include.path_with_extras)
+                continue
         if dep.pypi:
             fallbacks.append({"pip": dep.pypi})
-    return direct, fallbacks
+    return direct, fallbacks, includes
 
 
 def get_python_dependencies(
@@ -175,13 +189,27 @@ def get_python_dependencies(
         *,
         group: str | None = None,
     ) -> list[str]:
-        direct, fallbacks = _build_local_requirements(
+        direct, fallbacks, includes = _build_local_requirements(
             local_dependencies,
             p.path.parent,
             include_local_dependencies=include_local_dependencies,
-            explicit_pypi_already_parsed=group is None,
+            resolve_includes=group is not None,
         )
         entries = list(entries)
+        group_platforms = platforms
+        if includes:
+            included = parse_requirements(
+                *includes,
+                ignore_pins=ignore_pins,
+                overwrite_pins=overwrite_pins,
+                skip_dependencies=skip_dependencies,
+                verbose=verbose,
+            )
+            entries.extend(included.dependency_entries)
+            for optional_entries in included.optional_dependency_entries.values():
+                entries.extend(optional_entries)
+            group_platforms = platforms or included.platforms
+        # Parse only implicit fallbacks; `use: pypi` is already handled.
         _add_dependencies(
             fallbacks,
             {},
@@ -197,7 +225,7 @@ def get_python_dependencies(
         raw_fallbacks = {dep["pip"] for dep in fallbacks}
         return [
             compact if (compact := dep.replace(" ", "", 1)) in raw_fallbacks else dep
-            for dep in filter_python_dependencies(entries, platforms)
+            for dep in filter_python_dependencies(entries, group_platforms)
         ] + direct
 
     dependencies = _export(
@@ -208,9 +236,7 @@ def get_python_dependencies(
     for section, deps in data.get("optional_dependencies", {}).items():
         local_dependencies = _optional_local_dependencies(deps)
         entries = requirements.optional_dependency_entries.get(section, [])
-        # Keep optional paths in their own extra, even if local installs are disabled.
-        if entries or local_dependencies:
-            extras[section] = _export(entries, local_dependencies, group=section)
+        extras[section] = _export(entries, local_dependencies, group=section)
 
     return Dependencies(dependencies=dependencies, extras=extras)
 

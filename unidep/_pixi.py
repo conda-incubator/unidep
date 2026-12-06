@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import copy
 import os
 import re
 import sys
@@ -15,12 +14,12 @@ from ruamel.yaml import YAML
 
 from unidep._dependencies_parsing import (
     DependencyEntry,
-    _apply_local_dependency_override,
     _effective_local_dependencies,
     _load,
-    _move_local_optional_dependencies_to_local_dependencies,
-    _str_is_path_like,
+    _optional_local_dependencies,
+    _selected_optional_groups,
     _try_parse_local_dependency_requirement_file,
+    get_local_dependencies,
     parse_requirements,
 )
 from unidep._dependency_selection import select_conda_like_requirements
@@ -355,14 +354,13 @@ def _discover_local_dependency_graph(  # noqa: PLR0912, C901, PLR0915
         seen.add(node)
         discovered.append(node)
 
-        data = copy.deepcopy(_load(node.path, yaml))
-        _move_local_optional_dependencies_to_local_dependencies(
-            data=data,
-            path_with_extras=node,
-            verbose=False,
-        )
+        data = _load(node.path, yaml)
+        selected_groups = _selected_optional_groups(data, node.extras)
+        local_dependencies = get_local_dependencies(data)
+        for deps in selected_groups.values():
+            local_dependencies.extend(_optional_local_dependencies(deps))
         effective_local_dependencies = _effective_local_dependencies(
-            data=data,
+            local_dependencies,
             base_dir=node.path.parent,
             overrides=local_dependency_overrides,
         )
@@ -371,16 +369,16 @@ def _discover_local_dependency_graph(  # noqa: PLR0912, C901, PLR0915
             optional_groups = data.get("optional_dependencies", {})
             if isinstance(optional_groups, Mapping):
                 for group_name, group_deps in optional_groups.items():
-                    if not isinstance(group_deps, list):
+                    if group_name in selected_groups or not isinstance(
+                        group_deps,
+                        list,
+                    ):
                         continue
-                    for dep in group_deps:
-                        if isinstance(dep, Mapping) or not _str_is_path_like(dep):
-                            continue
-                        effective_local_dep = _apply_local_dependency_override(
-                            local_dependency=LocalDependency(local=dep),
-                            base_dir=node.path.parent,
-                            overrides=local_dependency_overrides,
-                        )
+                    for effective_local_dep in _effective_local_dependencies(
+                        _optional_local_dependencies(group_deps),
+                        base_dir=node.path.parent,
+                        overrides=local_dependency_overrides.copy(),
+                    ):
                         if effective_local_dep.use != "local":
                             continue
                         requirements_dep_file = (

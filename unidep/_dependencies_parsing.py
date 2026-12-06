@@ -189,7 +189,7 @@ class _LoadedRequirementData(NamedTuple):
     include_base: bool
     is_nested: bool
     optional_groups: dict[str, list[Any]]
-    pypi_dependencies: list[dict[str, str]]
+    pypi_dependencies: dict[str | None, list[dict[str, str]]]
 
 
 def _parse_overwrite_pins(overwrite_pins: list[str]) -> dict[str, str | None]:
@@ -425,26 +425,6 @@ def _optional_local_dependencies(deps: list[Any]) -> list[LocalDependency]:
     return [local for dep in deps if (local := _optional_local_dependency(dep))]
 
 
-def _move_local_optional_dependencies_to_local_dependencies(
-    *,
-    data: dict[str, Any],
-    path_with_extras: PathWithExtras,
-    verbose: bool = False,  # noqa: ARG001 - Kept for the Pixi graph caller.
-) -> None:
-    """Promote selected paths in Pixi's private, mutable copy of the config."""
-    for group, deps in _selected_optional_groups(data, path_with_extras.extras).items():
-        remaining = []
-        for dep in deps:
-            if _optional_local_dependency(dep):
-                data.setdefault("local_dependencies", []).append(dep)
-            else:
-                remaining.append(dep)
-        if remaining:
-            data["optional_dependencies"][group] = remaining
-        else:
-            del data["optional_dependencies"][group]
-
-
 def _update_data_structures(
     *,
     path_with_extras: PathWithExtras,
@@ -475,7 +455,7 @@ def _update_data_structures(
         if not include_base and not optional_groups:
             return  # Base and selected extras already visited (including cycles).
         seen_groups.update(optional_groups)
-    pypi_dependencies: list[dict[str, str]] = []
+    pypi_dependencies: dict[str | None, list[dict[str, str]]] = {}
     loaded_data.append(
         _LoadedRequirementData(
             data,
@@ -488,31 +468,46 @@ def _update_data_structures(
         ),
     )
 
-    local_dependencies: list[LocalDependency] = []
-    if is_nested or include_root_optional_paths:
-        for deps in optional_groups.values():
-            local_dependencies.extend(_optional_local_dependencies(deps))
-    for effective_local_dep in _effective_local_dependencies(
-        data=data,
-        extra_dependencies=local_dependencies,
-        include_base=include_base,
-        base_dir=path.parent,
-        overrides=local_dependency_overrides,
-    ):
-        if effective_local_dep.use == "pypi":
-            assert effective_local_dep.pypi is not None
-            pypi_dependencies.append({"pip": effective_local_dep.pypi})
-        elif effective_local_dep.use == "local" and include_local_dependencies:
-            _add_local_dependencies(
-                local_dependency=effective_local_dep.local,
-                path=path,
-                loaded_data=loaded_data,
-                seen=seen,
-                yaml=yaml,
-                local_dependency_overrides=local_dependency_overrides,
-                local_dependency_chain=(*local_dependency_chain, resolved),
-                verbose=verbose,
-            )
+    base = get_local_dependencies(data) if include_base else []
+    scoped_local_dependencies: dict[str | None, list[LocalDependency]] = {None: base}
+    for optional_group, deps in optional_groups.items():
+        local = _optional_local_dependencies(deps)
+        if is_nested:
+            base.extend(local)
+        else:
+            scoped_local_dependencies[optional_group] = local
+    for group, local_deps in scoped_local_dependencies.items():
+        # Optional groups can override local choices without changing the base.
+        overrides = (
+            local_dependency_overrides
+            if group is None
+            else local_dependency_overrides.copy()
+        )
+        for effective_local_dep in _effective_local_dependencies(
+            local_deps,
+            base_dir=path.parent,
+            overrides=overrides,
+        ):
+            if effective_local_dep.use == "pypi":
+                assert effective_local_dep.pypi is not None
+                pypi_dependencies.setdefault(group, []).append(
+                    {"pip": effective_local_dep.pypi},
+                )
+            elif (
+                effective_local_dep.use == "local"
+                and include_local_dependencies
+                and (group is None or include_root_optional_paths)
+            ):
+                _add_local_dependencies(
+                    local_dependency=effective_local_dep.local,
+                    path=path,
+                    loaded_data=loaded_data,
+                    seen=seen,
+                    yaml=yaml,
+                    local_dependency_overrides=overrides,
+                    local_dependency_chain=(*local_dependency_chain, resolved),
+                    verbose=verbose,
+                )
 
 
 def _resolve_local_dependency_path(base_dir: Path, local: str) -> Path:
@@ -563,16 +558,12 @@ def _apply_local_dependency_override(
 
 
 def _effective_local_dependencies(
+    local_dependencies: Sequence[LocalDependency],
     *,
-    data: dict[str, Any],
-    extra_dependencies: Sequence[LocalDependency] = (),
-    include_base: bool = True,
     base_dir: Path,
     overrides: dict[Path, LocalDependency],
 ) -> list[LocalDependency]:
     """Return local dependencies after applying global ``use`` overrides."""
-    local_dependencies = get_local_dependencies(data) if include_base else []
-    local_dependencies.extend(extra_dependencies)
     for local_dep_obj in local_dependencies:
         if local_dep_obj.use != "local":
             _apply_local_dependency_override(
@@ -714,7 +705,7 @@ def parse_requirements(
         base_dependencies = data.get("dependencies", []) if loaded.include_base else []
         sequences: list[tuple[str | None, Sequence[str | dict[str, str]]]] = [
             (None, base_dependencies),
-            (None, loaded.pypi_dependencies),
+            *loaded.pypi_dependencies.items(),
         ]
         sequences.extend(loaded.optional_groups.items())
         for group, deps in sequences:
@@ -722,7 +713,7 @@ def parse_requirements(
             target_entries = dependency_entries
             if group is not None and not loaded.is_nested:
                 if not any(_optional_local_dependency(dep) is None for dep in deps):
-                    if verbose:
+                    if verbose and group not in loaded.pypi_dependencies:
                         print(
                             f"📄 Removing empty `{group}` section from "
                             "`optional_dependencies`",
@@ -911,8 +902,7 @@ def _extract_local_dependencies(  # noqa: PLR0912
         for dep in _optional_local_dependencies(deps)
     ]
     for effective_local_dep in _effective_local_dependencies(
-        data=data,
-        extra_dependencies=local_dependencies,
+        [*get_local_dependencies(data), *local_dependencies],
         base_dir=path.parent,
         overrides=local_dependency_overrides,
     ):

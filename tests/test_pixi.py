@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import textwrap
 from itertools import permutations
 from pathlib import Path
@@ -10,9 +11,9 @@ from typing import Any
 
 import pytest
 
-try:
+if sys.version_info >= (3, 11):
     import tomllib
-except ImportError:  # pragma: no cover
+else:
     import tomli as tomllib
 
 from unidep._conflicts import VersionConflictError
@@ -3623,3 +3624,34 @@ def test_pixi_monorepo_optional_aggregator_transitive_deps_in_env(
     assert "lib" in app_extras_env, (
         f"transitive dep 'lib' missing from app-extras env: {app_extras_env}"
     )
+
+
+@pytest.mark.parametrize("select_extra", [False, True])
+def test_pixi_monorepo_optional_pypi_fallback_is_scoped(
+    tmp_path: Path,
+    *,
+    select_extra: bool,
+) -> None:
+    app, other = _setup_app_lib_other(
+        tmp_path,
+        """\
+        - local: ./helper
+          pypi: pytest>=7
+          use: pypi
+        - local: ../lib
+        """,
+    )
+    if select_extra:
+        app = Path(f"{app}[dev]")
+    data = _generate_and_load(tmp_path / "pixi.toml", app, other)
+    features = data["feature"]
+    envs = data["environments"]
+    if select_extra:
+        assert features["app"]["pypi-dependencies"] == {"pytest": ">=7"}
+        assert "app-dev" not in features
+        assert "lib" in envs["default"]
+    else:
+        assert "pytest" not in features["app"].get("pypi-dependencies", {})
+        assert features["app-dev"]["pypi-dependencies"] == {"pytest": ">=7"}
+        assert "lib" not in envs["default"]
+        assert "lib" in envs["app-dev"]

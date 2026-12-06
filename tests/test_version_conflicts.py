@@ -75,13 +75,15 @@ def test_is_valid_pinning(operator: str, version: str) -> None:
     ],
 )
 def test_combine_version_pinnings(pinnings: list[str], expected: str) -> None:
-    assert combine_version_pinnings(pinnings) == expected
+    assert combine_version_pinnings(pinnings, which="pip") == expected
     # Try reversing the order of the pinnings
     if "," not in expected:
-        assert combine_version_pinnings(pinnings[::-1]) == expected
+        assert combine_version_pinnings(pinnings[::-1], which="pip") == expected
     else:
         parts = expected.split(",")
-        assert combine_version_pinnings(pinnings[::-1]) == ",".join(parts[::-1])
+        assert combine_version_pinnings(pinnings[::-1], which="pip") == ",".join(
+            parts[::-1],
+        )
 
 
 @pytest.mark.parametrize(
@@ -122,7 +124,7 @@ def test_contradictory_pinnings(pinnings: list[str]) -> None:
         VersionConflictError,
         match=f"Contradictory version pinnings found for `None`: {p1} and {p2}",
     ):
-        combine_version_pinnings(pinnings)
+        combine_version_pinnings(pinnings, which="pip")
 
 
 def test_exact_pinning_with_contradictory_ranges() -> None:
@@ -130,13 +132,13 @@ def test_exact_pinning_with_contradictory_ranges() -> None:
         VersionConflictError,
         match="Contradictory version pinnings found for `None`: =3 and <2",
     ):
-        combine_version_pinnings(["=3", "<2", ">4"])
+        combine_version_pinnings(["=3", "<2", ">4"], which="pip")
 
     with pytest.raises(
         VersionConflictError,
         match="Contradictory version pinnings found for `None`: =3 and <1",
     ):
-        assert combine_version_pinnings(["=3", "<1", ">4"])
+        assert combine_version_pinnings(["=3", "<1", ">4"], which="pip")
 
 
 def test_multiple_exact_pinnings() -> None:

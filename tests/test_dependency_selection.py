@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, cast
 import pytest
 from packaging.requirements import Requirement
 
+from unidep._conda_env import create_conda_env_specification
 from unidep._conflicts import VersionConflictError
 from unidep._dependencies_parsing import DependencyOrigin, parse_requirements
 from unidep._dependency_selection import (
@@ -439,3 +440,86 @@ def test_pip_aliases_of_distinct_conda_packages_keep_both_constraints(
             requirements.platforms,
         ),
     ) == {"linux-64": [("pip", "foo[dev]", ">=2")]}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    ("pins", "conda_pin", "pip_pin"),
+    [
+        (("=2", "=2.0"), "=2,=2.0", "==2"),
+        (("=2.0", "!=2.0.3"), "!=2.0.3,=2.0", "==2.0"),
+    ],
+)
+def test_conda_prefix_pins_and_pip_exact_pins_are_merged_separately(
+    tmp_path: Path,
+    *,
+    reverse: bool,
+    pins: tuple[str, str],
+    conda_pin: str,
+    pip_pin: str,
+) -> None:
+    first, second = pins[::-1] if reverse else pins
+    parsed = parse_requirements(
+        _write_requirements(
+            tmp_path,
+            f"""\
+        platforms: [linux-64]
+        dependencies:
+          - pandas {first}
+          - pandas {second}
+        """,
+        ),
+    )
+    env_spec = create_conda_env_specification(
+        parsed.dependency_entries,
+        [],
+        parsed.platforms,
+    )
+    assert env_spec.conda == [f"pandas {conda_pin}"]
+    assert not env_spec.pip
+    assert filter_python_dependencies(parsed.dependency_entries, parsed.platforms) == [
+        f"pandas {pip_pin}",
+    ]
+
+
+def test_marked_pip_alternative_is_not_installed_alongside_conda(
+    tmp_path: Path,
+) -> None:
+    parsed = parse_requirements(
+        _write_requirements(
+            tmp_path,
+            """\
+        platforms: [win-64]
+        dependencies:
+          - conda: pywin32:win
+            pip: 'pywin32; sys_platform == "win32"'
+        """,
+        ),
+    )
+    env_spec = create_conda_env_specification(
+        parsed.dependency_entries,
+        [],
+        parsed.platforms,
+    )
+    assert env_spec.conda == []
+    assert env_spec.pip == ['pywin32; sys_platform == "win32"']
+
+
+def test_scoped_pip_precedence_rejects_a_mix_of_installers(tmp_path: Path) -> None:
+    parsed = parse_requirements(
+        _write_requirements(
+            tmp_path,
+            """\
+        platforms: [linux-64]
+        dependencies:
+          - conda: foo >=2
+            pip: 'foo >=1; python_version < "3.10"'
+          - pip: foo[extra]
+        """,
+        ),
+    )
+    with pytest.raises(
+        ValueError,
+        match="marker-scoped alternatives select both Conda and Pip",
+    ):
+        create_conda_env_specification(parsed.dependency_entries, [], parsed.platforms)
