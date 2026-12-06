@@ -329,12 +329,19 @@ def _set_editable_overrides(
             section.pop("pypi-options", None)
 
 
-def _pypi_extras(sections: Sequence[dict[str, Any]]) -> dict[str, set[str]]:
+def _pypi_dependencies(section: dict[str, Any]) -> dict[str, VersionSpec]:
+    return {
+        canonicalize_name(key): dep
+        for key, dep in section.get("pypi-dependencies", {}).items()
+    }
+
+
+def _pypi_extras(dependencies: Sequence[dict[str, VersionSpec]]) -> dict[str, set[str]]:
     result: dict[str, set[str]] = defaultdict(set)
-    for section in sections:
-        for key, dep in section.get("pypi-dependencies", {}).items():
+    for deps in dependencies:
+        for key, dep in deps.items():
             if isinstance(dep, dict) and (extras := dep.get("extras")):
-                result[canonicalize_name(key)].update(extras)
+                result[key].update(extras)
     return result
 
 
@@ -344,34 +351,40 @@ def _environment_editable_overrides(
     platforms: Sequence[str],
 ) -> EditableOverrides:
     """Collect overrides whose paths and extras agree across the environment."""
-    editables: EditableOverrides = {}
-    for section in sections:
-        for package, spec in _editable_overrides(section).items():
-            path = spec["path"]
-            other_path = editables.setdefault(package, spec)["path"]
-            if other_path != path:
-                msg = (
-                    f"Conflicting editable paths for '{package}' in environment "
-                    f"'{env_name}': {other_path!r} and {path!r}"
-                )
-                raise ValueError(msg)
+    by_platform: list[EditableOverrides] = []
+    for platform in platforms:
+        # A target requirement replaces the base requirement in its own feature.
+        effective = [
+            _pypi_dependencies(section)
+            | _pypi_dependencies(section.get("target", {}).get(platform, {}))
+            for section in sections
+        ]
+        editables: EditableOverrides = {}
+        for deps in effective:
+            for package, spec in deps.items():
+                if not isinstance(spec, dict) or not spec.get("editable"):
+                    continue
+                path = spec["path"]
+                override = {"path": path, "editable": True}
+                other_path = editables.setdefault(package, override)["path"]
+                if other_path != path:
+                    msg = (
+                        f"Conflicting editable paths for '{package}' in environment "
+                        f"'{env_name}': {other_path!r} and {path!r}"
+                    )
+                    raise ValueError(msg)
 
-    requests = [
-        _pypi_extras([*sections, *(s.get("target", {}).get(p, {}) for s in sections)])
-        for p in platforms
-    ]
-    wanted: EditableOverrides = {}
-    for package, base in editables.items():
-        variants = {frozenset(request.get(package, ())) for request in requests}
-        if len(variants) > 1:
-            # Pixi cannot express different extras per platform in an override.
-            continue
-        spec = dict(base)
-        spec.pop("extras", None)
-        if extras := variants.pop():
-            spec["extras"] = sorted(extras)
-        wanted[package] = spec
-    return wanted
+        requests = _pypi_extras(effective)
+        for package in editables.keys() & requests.keys():
+            editables[package]["extras"] = sorted(requests[package])
+        by_platform.append(editables)
+
+    # Overrides are feature-wide: the same checkout and extras must apply everywhere.
+    return {
+        package: spec
+        for package, spec in by_platform[0].items()
+        if all(editables.get(package) == spec for editables in by_platform[1:])
+    }
 
 
 def _finalize_editable_overrides(pixi_data: dict[str, Any]) -> None:
@@ -415,7 +428,8 @@ def _finalize_editable_overrides(pixi_data: dict[str, Any]) -> None:
 
     for name, contexts in uses.items():
         section = features[name]
-        requests = _pypi_extras([section, *section.get("target", {}).values()])
+        scopes = [section, *section.get("target", {}).values()]
+        requests = _pypi_extras([_pypi_dependencies(scope) for scope in scopes])
         for package in sorted(overrides[name].keys() | requests.keys()):
             spec = wanted[contexts[0][0]].get(package)
             if spec is not None and all(

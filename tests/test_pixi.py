@@ -24,6 +24,7 @@ from unidep._pixi import (
     _derive_feature_names,
     _discover_local_dependency_graph,
     _editable_dependency_path,
+    _environment_editable_overrides,
     _extract_dependencies,
     _feature_platforms_for_entries,
     _filter_targets_by_platforms,
@@ -3662,7 +3663,7 @@ def test_pixi_target_only_extra_omits_shared_override(tmp_path: Path) -> None:
     assert data["environments"]["dev"] == ["dev"]
 
 
-def test_pixi_implicit_default_retains_extras_with_target_pins(tmp_path: Path) -> None:
+def test_pixi_target_registry_pins_shadow_editable(tmp_path: Path) -> None:
     app = tmp_path / "app"
     _make_local_checkout(app, "my-lib")
     req = _write_file(
@@ -3679,11 +3680,27 @@ def test_pixi_implicit_default_retains_extras_with_target_pins(tmp_path: Path) -
     for platform, pin in (("linux-64", "==1"), ("osx-64", "==2")):
         spec = data["target"][platform]["pypi-dependencies"]["my-lib"]
         assert spec == {"version": pin, "extras": ["fast"]}
-    assert data["pypi-options"]["dependency-overrides"]["my-lib"] == {
-        "path": "./app",
-        "editable": True,
-        "extras": ["fast"],
+    assert data["pypi-dependencies"]["my_lib"] == {"path": "./app", "editable": True}
+    assert "pypi-options" not in data
+
+
+@pytest.mark.parametrize("other_feature", [False, True])
+def test_pixi_target_shadow_is_feature_local(*, other_feature: bool) -> None:
+    editable = {"path": "./app", "editable": True}
+    section: dict[str, Any] = {
+        "pypi-dependencies": {"my_lib": editable},
+        "target": {"linux-64": {"pypi-dependencies": {"MY..LIB": "*"}}},
     }
+    sections = [section]
+    if other_feature:
+        sections.append({"pypi-dependencies": {"my-lib": editable}})
+
+    overrides = _environment_editable_overrides(
+        "default",
+        sections,
+        ["linux-64", "osx-64"],
+    )
+    assert overrides == ({"my-lib": editable} if other_feature else {})
 
 
 def test_pixi_all_combines_explicit_extras_without_leaking(tmp_path: Path) -> None:
