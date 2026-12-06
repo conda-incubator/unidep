@@ -255,6 +255,7 @@ def test_install_repairs_extras_when_base_or_alternative_is_locked(
     [
         (">=2.32", "2.31", True),
         (">=2.30", "2.31", False),
+        (">=2.31", "2.31+local", False),
         ("=2.31", "2.31", False),
         (">=2.30 ; python_version >= '3.10'", "2.31rc1", False),
         (">=2.30", "not-pep440", True),
@@ -293,13 +294,18 @@ def test_install_checks_locked_version_for_a_pinned_pip_requirement(
     [
         (">=2", "1.26.4", False),
         (">=2, <3", "2.1.0", True),
-        ("=2.1", "2.1.5", True),
-        ("2.1", "2.1.5", False),
+        ("==2.1", "2.1.0", True),
+        ("=2.1", "2.1.5", False),
+        ("==2.*", "2.1.0", False),
         (">=2 py312_*", "2.1.0", False),
         ("[channel=conda-forge]", "2.1.0", False),
+        (">=2.1.0", "2.1.0+local", False),
+        (">2.1.0", "2.1.0.post1", False),
+        ("<2.1.0", "2.0.0rc1", False),
+        (">=2.1.0rc1", "2.1.0", False),
         (">=2", "2.1.0_custom", False),
         ("", "2.1.0_custom", True),
-        ("*", "2.1.0_custom", True),
+        ("*", "2.1.0", False),
     ],
 )
 def test_install_checks_locked_version_for_deferred_conda_requirement(

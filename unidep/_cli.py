@@ -13,6 +13,7 @@ import itertools
 import json
 import os
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -36,7 +37,6 @@ from unidep._conda_lock import (
     conda_lock_command,
     read_lock_exclusions,
 )
-from unidep._conflicts import extract_version_operator
 from unidep._dependencies_parsing import (
     DependencyEntry,
     _load,
@@ -97,6 +97,8 @@ except ImportError:  # pragma: no cover
     from argparse import HelpFormatter as _HelpFormatter  # type: ignore[assignment]
 
 _DEP_FILES = "`requirements.yaml` or `pyproject.toml`"
+_CONDA_NUMERIC_VERSION = re.compile(r"[0-9]+(?:\.[0-9]+)*")
+_CONDA_NUMERIC_PIN = re.compile(rf"(?:==|!=|[<>]=?)\s*{_CONDA_NUMERIC_VERSION.pattern}")
 CondaExecutable = Literal["conda", "mamba", "micromamba"]
 
 
@@ -1305,27 +1307,25 @@ def _locked_version_satisfies(versions: set[str], required: Spec) -> bool:
     pin = required.pin or ""
     if required.which == "pip":
         pin, _ = split_pip_marker(pin)
-    elif pin == "*":
-        pin = ""
     if not pin:
         return True
 
-    tokens = []
-    for constraint in pin.split(","):
-        token = constraint.strip()
-        operator = extract_version_operator(token)
-        if operator == "=":
-            version = token[1:].strip()
-            if required.which == "conda":  # Conda's single '=' is a prefix.
-                version = f"{version.removesuffix('.*')}.*"
-            token = f"=={version}"
-        elif not operator and required.which == "conda":
-            token = f"=={token}"
-        tokens.append(token)
+    tokens = [token.strip() for token in pin.split(",")]
+    if required.which == "conda":
+        # Only compare within the subset where Conda and PEP 440 agree.
+        if not all(_CONDA_NUMERIC_PIN.fullmatch(token) for token in tokens):
+            return False
+        versions = {v for v in versions if _CONDA_NUMERIC_VERSION.fullmatch(v)}
+    else:
+        tokens = [
+            f"={token}"
+            if token.startswith("=") and not token.startswith("==")
+            else token
+            for token in tokens
+        ]
     try:
         specifiers = SpecifierSet(",".join(tokens))
     except InvalidSpecifier:
-        # Version data alone cannot prove build or channel constraints.
         return False
     for version in versions:
         with suppress(InvalidVersion):
