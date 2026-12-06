@@ -8,6 +8,7 @@ from typing import get_args
 from unittest.mock import patch
 
 import pytest
+from packaging.requirements import Requirement
 
 from unidep.platform_definitions import Platform, Selector, Spec
 from unidep.utils import (
@@ -17,6 +18,7 @@ from unidep.utils import (
     collect_selector_platforms,
     escape_unicode,
     extract_matching_platforms,
+    format_pip_requirement,
     get_package_version,
     identify_current_platform,
     parse_package_str,
@@ -476,3 +478,15 @@ def test_path_with_extras_hash_uses_unique_extras() -> None:
     second = PathWithExtras(first.path, ["docs", "dev", "dev"])
     assert first == second
     assert {first, second} == {first}
+
+
+@pytest.mark.parametrize("separator", ["@", " @", "@ ", " @ "])
+def test_format_marked_direct_url_preserves_required_whitespace(separator: str) -> None:
+    url = "https://example.org/demo.whl;download=1"
+    formatted = format_pip_requirement(
+        f'demo[dev]{separator}{url}\t; python_version < "3.11"',
+    )
+    requirement = Requirement(formatted)
+    assert requirement.url == url
+    assert requirement.marker is not None
+    assert str(requirement.marker) == 'python_version < "3.11"'

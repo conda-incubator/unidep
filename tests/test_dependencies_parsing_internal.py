@@ -12,6 +12,7 @@ from unidep._dependencies_parsing import (
     _load,
     parse_requirements,
 )
+from unidep._doctor import _check_project_local_dependencies
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -219,3 +220,70 @@ def test_rejects_unknown_config_key(
     path.write_text(content)
     with pytest.raises(ValueError, match=message):
         parse_requirements(path)
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "expected"),
+    [
+        ("requirements.yaml", "[]\n", "configuration"),
+        ("requirements.yaml", "optional_dependencies: []\n", "optional_dependencies"),
+        ("requirements.yaml", "dependencies: {conda: numpy}\n", "dependencies"),
+        ("requirements.yaml", "local_dependencies: 7\n", "local_dependencies"),
+        ("requirements.yaml", "includes: hello\n", "includes"),
+        ("requirements.yaml", "channels: conda-forge\n", "channels"),
+        ("requirements.yaml", "platforms: {}\n", "platforms"),
+        (
+            "pyproject.toml",
+            "[tool.unidep]\noptional_dependencies = []\n",
+            "optional_dependencies",
+        ),
+        ("pyproject.toml", "[tool]\nunidep = []\n", "configuration"),
+        ("pyproject.toml", "tool = []\n", "[tool]"),
+        ("pyproject.toml", "project = []\n[tool.unidep]\n", "[project]"),
+        (
+            "pyproject.toml",
+            "[project]\ndependencies = 7\n[tool.unidep]\n",
+            "[project].dependencies",
+        ),
+    ],
+)
+def test_malformed_config_types_raise_path_qualified_value_errors(
+    tmp_path: Path,
+    filename: str,
+    content: str,
+    expected: str,
+) -> None:
+    path = tmp_path / filename
+    path.write_text(content)
+    with pytest.raises(ValueError, match="must be a") as error:
+        parse_requirements(path)
+    assert str(path) in str(error.value)
+    assert expected in str(error.value)
+
+
+def test_null_optional_groups_are_treated_as_absent(tmp_path: Path) -> None:
+    path = tmp_path / "requirements.yaml"
+    path.write_text("dependencies: [numpy]\noptional_dependencies: null\n")
+    parsed = parse_requirements(path, extras="*")
+    assert "numpy" in parsed.requirements
+    assert not parsed.optional_dependencies
+
+
+def test_directory_discovers_malformed_toml_tool_table(tmp_path: Path) -> None:
+    path = tmp_path / "pyproject.toml"
+    path.write_text("tool = []\n")
+    with pytest.raises(
+        ValueError,
+        match=r"\[tool\].*pyproject.toml.*must be a mapping",
+    ):
+        parse_requirements(tmp_path)
+
+
+def test_doctor_reports_invalid_optional_dependencies_mapping(tmp_path: Path) -> None:
+    path = tmp_path / "requirements.yaml"
+    path.write_text("optional_dependencies: []\n")
+    (finding,) = _check_project_local_dependencies(tmp_path)
+    assert finding.code == "project-local-dependency-scan-failed"
+    assert finding.details is not None
+    assert "`optional_dependencies`" in finding.details
+    assert str(path) in finding.details

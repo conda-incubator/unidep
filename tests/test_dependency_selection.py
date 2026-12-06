@@ -523,3 +523,42 @@ def test_scoped_pip_precedence_rejects_a_mix_of_installers(tmp_path: Path) -> No
         match="marker-scoped alternatives select both Conda and Pip",
     ):
         create_conda_env_specification(parsed.dependency_entries, [], parsed.platforms)
+
+
+@pytest.mark.parametrize("equality", ["=2.5.1", "==2.5.*"])
+def test_pip_equality_does_not_drop_excluded_local_build(
+    tmp_path: Path,
+    equality: str,
+) -> None:
+    parsed = parse_requirements(
+        _write_requirements(
+            tmp_path,
+            f"""\
+        dependencies:
+          - pip: torch {equality}
+          - pip: torch !=2.5.1+cpu
+        """,
+        ),
+    )
+    (dependency,) = filter_python_dependencies(parsed.dependency_entries)
+    specifier = Requirement(dependency).specifier
+    assert specifier.contains("2.5.1")
+    assert specifier.contains("2.5.1+cuda")
+    assert not specifier.contains("2.5.1+cpu")
+
+
+def test_pip_local_equality_conflicts_with_public_version_exclusion(
+    tmp_path: Path,
+) -> None:
+    parsed = parse_requirements(
+        _write_requirements(
+            tmp_path,
+            """\
+        dependencies:
+          - pip: torch =2.5.1+cpu
+          - pip: torch !=2.5.1
+        """,
+        ),
+    )
+    with pytest.raises(VersionConflictError, match="Contradictory version pinnings"):
+        filter_python_dependencies(parsed.dependency_entries)

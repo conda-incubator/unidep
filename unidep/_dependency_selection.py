@@ -283,7 +283,7 @@ def _normalized_pinnings_are_satisfiable(  # noqa: PLR0911, PLR0912
             upper = _stricter_upper_bound(upper, (parsed_version, True))
 
     if exact is not None:
-        if exact in excluded:
+        if exact in excluded or Version(exact.public) in excluded:
             return False
         if lower is not None and (
             exact < lower[0] or (exact == lower[0] and not lower[1])

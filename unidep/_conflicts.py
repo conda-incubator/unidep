@@ -10,6 +10,7 @@ from itertools import combinations
 from typing import TYPE_CHECKING, get_args
 
 from packaging import version
+from packaging.specifiers import Specifier
 
 from unidep.platform_definitions import Platform, Spec
 from unidep.utils import defaultdict_to_dict
@@ -365,20 +366,28 @@ def combine_version_pinnings(
     # the other constraints so neither a narrower prefix nor an exclusion is lost.
     if exact_pinnings and which == "pip":
         exact_pin = min(exact_pinnings)
-        exact_version = version.parse(exact_pin[1:])
+        equality = Specifier(f"={exact_pin}")
+        exact_version = version.parse(equality.version)
+        retained = [exact_pin]
         for other_pin in valid_pinnings:
             if not other_pin.startswith("="):
                 op, ver = _parse_pinning(other_pin)
+                if op == "!=" and Specifier(other_pin).contains(
+                    exact_version,
+                    prereleases=True,
+                ):
+                    if equality.contains(ver, prereleases=True):
+                        retained.append(other_pin)
+                    continue
                 if not (
                     (op == "<" and exact_version < ver)
                     or (op == "<=" and exact_version <= ver)
                     or (op == ">" and exact_version > ver)
                     or (op == ">=" and exact_version >= ver)
-                    or (op == "!=" and exact_version != ver)
                 ):
                     msg = f"{err_msg}: {exact_pin} and {other_pin}"
                     raise VersionConflictError(msg)
-        return exact_pin
+        return ",".join(retained)
 
     non_redundant_pinnings = [
         pin for pin in valid_pinnings if not _is_redundant(pin, valid_pinnings)

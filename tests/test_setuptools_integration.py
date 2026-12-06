@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import textwrap
 from pathlib import Path
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
+from packaging.requirements import Requirement
 from setuptools import Distribution
 
 from unidep._cli import _pip_subcommand
@@ -22,6 +24,9 @@ from unidep.utils import (
     package_name_from_setup_cfg,
     package_name_from_setup_py,
 )
+
+if TYPE_CHECKING:
+    from unidep.platform_definitions import Platform
 
 REPO_ROOT = Path(__file__).parent.parent
 
@@ -354,3 +359,74 @@ def test_optional_requirements_include_inherits_root_override(
     deps = get_python_dependencies(root, include_local_dependencies=True)
     assert deps.dependencies == expected
     assert deps.extras == {"dev": [*expected, "pytest"]}
+
+
+@pytest.mark.parametrize(
+    ("platforms", "expected"),
+    [
+        (None, {"pytest", "pywin32"}),
+        (["linux-64"], {"pytest"}),
+        (["win-64"], {"pywin32"}),
+    ],
+)
+def test_optional_include_platforms_are_inferred_unless_explicitly_filtered(
+    tmp_path: Path,
+    platforms: list[Platform] | None,
+    expected: set[str],
+) -> None:
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "requirements.yaml").write_text(
+        "platforms: [win-64]\ndependencies: [pywin32:win]\n",
+    )
+    root = tmp_path / "requirements.yaml"
+    root.write_text(
+        "platforms: [linux-64]\n"
+        "optional_dependencies: {dev: [pytest:linux, ./shared/requirements.yaml]}\n",
+    )
+    deps = get_python_dependencies(
+        root,
+        include_local_dependencies=True,
+        platforms=platforms,
+    )
+    assert {Requirement(dep).name for dep in deps.extras["dev"]} == expected
+
+
+def test_pip_export_preserves_marked_direct_url_without_space_after_at(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "requirements.yaml"
+    path.write_text(
+        """dependencies: [{pip: 'demo @https://example.org/demo.whl ; python_version < "3.11"'}]\n""",
+    )
+    (dependency,) = get_python_dependencies(path).dependencies
+    requirement = Requirement(dependency)
+    assert requirement.url == "https://example.org/demo.whl"
+    assert str(requirement.marker) == 'python_version < "3.11"'
+
+
+def test_pip_export_allocates_distinct_ids_for_includes_and_fallbacks(
+    tmp_path: Path,
+) -> None:
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    (shared / "requirements.yaml").write_text("dependencies: [pytest]\n")
+    root = tmp_path / "requirements.yaml"
+    root.write_text(
+        textwrap.dedent("""\
+        optional_dependencies:
+          dev:
+            - coverage
+            - ./shared/requirements.yaml
+            - local: ./missing
+              pypi: ruff>=1
+        """),
+    )
+    with patch(
+        "unidep._setuptools_integration.filter_python_dependencies",
+        wraps=filter_python_dependencies,
+    ) as export:
+        result = get_python_dependencies(root, include_local_dependencies=True)
+    assert result.extras["dev"] == ["coverage", "pytest", "ruff>=1"]
+    entries = export.call_args.args[0]
+    assert len({entry.identifier for entry in entries}) == len(entries) == 3

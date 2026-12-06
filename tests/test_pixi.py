@@ -3345,10 +3345,10 @@ def test_pixi_single_file_env_name_collision(tmp_path: Path) -> None:
     assert len(env_feature_lists) == 2
 
 
-def test_pixi_discover_graph_skips_non_list_optional_group(
+def test_pixi_discover_graph_rejects_non_list_optional_group(
     tmp_path: Path,
 ) -> None:
-    """Cover optional group dep that is not a list."""
+    """Malformed optional groups fail before graph discovery."""
     req = _write_file(
         tmp_path / "requirements.yaml",
         """\
@@ -3360,9 +3360,11 @@ def test_pixi_discover_graph_skips_non_list_optional_group(
           - linux-64
         """,
     )
-    result = _discover_local_dependency_graph([req])
-    assert len(result.roots) == 1
-    assert not result.optional_group_graph
+    with pytest.raises(
+        ValueError,
+        match="bad_group.*requirements.yaml.*must be a list",
+    ):
+        _discover_local_dependency_graph([req])
 
 
 def test_pixi_discover_graph_skips_non_local_optional_dep(
@@ -3655,3 +3657,39 @@ def test_pixi_monorepo_optional_pypi_fallback_is_scoped(
         assert features["app-dev"]["pypi-dependencies"] == {"pytest": ">=7"}
         assert "lib" not in envs["default"]
         assert "lib" in envs["app-dev"]
+
+
+@pytest.mark.parametrize("platforms", ["", 'platforms = ["linux-64"]'])
+def test_pixi_rejects_pep508_marked_project_dependencies(
+    tmp_path: Path,
+    platforms: str,
+) -> None:
+    project = _write_file(
+        tmp_path / "pyproject.toml",
+        f"""\
+        [project]
+        dependencies = [
+            "importlib-metadata<5; python_version < '3.10'",
+            "importlib-metadata>=8; python_version >= '3.10'",
+        ]
+        [tool.unidep]
+        project_dependency_handling = "pip-only"
+        {platforms}
+        """,
+    )
+    output = tmp_path / "pixi.toml"
+    with pytest.raises(
+        ValueError,
+        match=r"Pixi \[pypi-dependencies\].*PEP 508.*importlib-metadata.*unidep pip",
+    ):
+        generate_pixi_toml(project, output_file=output)
+    assert not output.exists()
+
+
+def test_pixi_selected_root_extra_cannot_skip_base_local_dependency(
+    tmp_path: Path,
+) -> None:
+    app, other = _setup_app_lib_other(tmp_path, "- {local: ../lib, use: skip}\n")
+    app.write_text(app.read_text() + "local_dependencies: [../lib]\n")
+    data = _generate_and_load(tmp_path / "pixi.toml", Path(f"{app}[dev]"), other)
+    assert "lib" in data["environments"]["default"]

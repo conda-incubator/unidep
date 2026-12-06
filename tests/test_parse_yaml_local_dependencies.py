@@ -590,3 +590,20 @@ def test_parse_requirements_unmanaged_local_dependency(tmp_path: Path) -> None:
     result = parse_requirements(req, verbose=False)
     # Parsing succeeds; unmanaged dep is silently skipped
     assert "numpy" in result.requirements
+
+
+def test_selected_root_extra_skip_does_not_remove_base_install_target(
+    tmp_path: Path,
+) -> None:
+    child = tmp_path / "child"
+    child.mkdir()
+    (child / "setup.py").write_text(
+        "from setuptools import setup\nsetup(name='child')\n",
+    )
+    (child / "requirements.yaml").write_text("dependencies: [numpy]\n")
+    root = tmp_path / "requirements.yaml"
+    root.write_text(
+        "local_dependencies: [./child]\n"
+        "optional_dependencies: {dev: [{local: ./child, use: skip}]}\n",
+    )
+    assert parse_local_dependencies(Path(f"{root}[dev]")) == {tmp_path: [child]}

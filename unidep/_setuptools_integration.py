@@ -7,6 +7,7 @@ This module provides setuptools integration for unidep.
 from __future__ import annotations
 
 import os
+from itertools import count
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -14,8 +15,8 @@ from unidep._dependencies_parsing import (
     DependencyEntry,
     _add_dependencies,
     _parse_overwrite_pins,
+    _parse_requirements_internal,
     _try_parse_local_dependency_requirement_file,
-    parse_requirements,
 )
 from unidep._dependency_selection import (
     collapse_selected_universals,
@@ -165,7 +166,8 @@ def get_python_dependencies(
         return Dependencies(dependencies=[], extras={})
 
     local_scopes: dict[str | None, _LocalDependencyScope] = {}
-    requirements = parse_requirements(
+    identifiers = count()
+    requirements = _parse_requirements_internal(
         p.path,
         ignore_pins=ignore_pins,
         overwrite_pins=overwrite_pins,
@@ -173,10 +175,9 @@ def get_python_dependencies(
         verbose=verbose,
         extras="*",
         include_local_dependencies=include_local_dependencies,
-        _root_local_scopes=local_scopes,
+        root_local_scopes=local_scopes,
+        identifiers=identifiers,
     )
-    if not platforms:
-        platforms = list(requirements.platforms)
     overwrite = _parse_overwrite_pins(overwrite_pins or [])
 
     def _export(entries: list[DependencyEntry], group: str | None) -> list[str]:
@@ -188,26 +189,30 @@ def get_python_dependencies(
             resolve_includes=group is not None,
         )
         entries = list(entries)
-        group_platforms = platforms
+        group_platforms = requirements.platforms
+        if platforms is not None:
+            group_platforms = platforms
         if includes:
-            included = parse_requirements(
+            included = _parse_requirements_internal(
                 *includes,
                 ignore_pins=ignore_pins,
                 overwrite_pins=overwrite_pins,
                 skip_dependencies=skip_dependencies,
                 verbose=verbose,
-                _inherited_local_overrides=scope.overrides,
+                inherited_local_overrides=scope.overrides,
+                identifiers=identifiers,
             )
             entries.extend(included.dependency_entries)
             for optional_entries in included.optional_dependency_entries.values():
                 entries.extend(optional_entries)
-            group_platforms = platforms or included.platforms
+            if platforms is None:
+                group_platforms = sorted(set(group_platforms) | set(included.platforms))
         # Parse only implicit fallbacks; `use: pypi` is already handled.
         _add_dependencies(
             fallbacks,
             {},
             entries,
-            len(entries) - 1,
+            identifiers,
             ignore_pins or [],
             overwrite,
             skip_dependencies or [],

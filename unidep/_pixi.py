@@ -14,12 +14,10 @@ from ruamel.yaml import YAML
 
 from unidep._dependencies_parsing import (
     DependencyEntry,
-    _effective_local_dependencies,
     _load,
-    _optional_local_dependencies,
+    _scoped_local_dependencies,
     _selected_optional_groups,
     _try_parse_local_dependency_requirement_file,
-    get_local_dependencies,
     parse_requirements,
 )
 from unidep._dependency_selection import select_conda_like_requirements
@@ -317,7 +315,7 @@ class LocalDependencyGraph(NamedTuple):
     optional_group_unmanaged_graph: dict[PathWithExtras, dict[str, list[Path]]]
 
 
-def _discover_local_dependency_graph(  # noqa: PLR0912, C901, PLR0915
+def _discover_local_dependency_graph(
     requirements_files: Sequence[Path],
 ) -> LocalDependencyGraph:
     """Discover requirement files reachable via local_dependencies.
@@ -356,93 +354,52 @@ def _discover_local_dependency_graph(  # noqa: PLR0912, C901, PLR0915
 
         data = _load(node.path, yaml)
         selected_groups = _selected_optional_groups(data, node.extras)
-        local_dependencies = get_local_dependencies(data)
-        for deps in selected_groups.values():
-            local_dependencies.extend(_optional_local_dependencies(deps))
-        effective_local_dependencies = _effective_local_dependencies(
-            local_dependencies,
+        is_root = node in roots_set
+        scoped_dependencies = _scoped_local_dependencies(
+            data,
+            data.get("optional_dependencies", {}) if is_root else selected_groups,
             base_dir=node.path.parent,
             overrides=local_dependency_overrides,
+            is_nested=not is_root,
         )
-
-        if node in roots_set:
-            optional_groups = data.get("optional_dependencies", {})
-            if isinstance(optional_groups, Mapping):
-                for group_name, group_deps in optional_groups.items():
-                    if group_name in selected_groups or not isinstance(
-                        group_deps,
-                        list,
-                    ):
-                        continue
-                    for effective_local_dep in _effective_local_dependencies(
-                        _optional_local_dependencies(group_deps),
-                        base_dir=node.path.parent,
-                        overrides=local_dependency_overrides.copy(),
-                    ):
-                        if effective_local_dep.use != "local":
-                            continue
-                        requirements_dep_file = (
-                            _try_parse_local_dependency_requirement_file(
-                                base_dir=node.path.parent,
-                                local_dependency=effective_local_dep.local,
-                            )
-                        )
-                        if requirements_dep_file is None:
-                            unmanaged_local_dir = (
-                                _unmanaged_installable_local_project_dir(
-                                    base_dir=node.path.parent,
-                                    local_dependency=effective_local_dep.local,
-                                )
-                            )
-                            if unmanaged_local_dir is None:
-                                continue
-                            unmanaged_group_edges = (
-                                optional_group_unmanaged_graph.setdefault(
-                                    node,
-                                    {},
-                                ).setdefault(group_name, [])
-                            )
-                            if unmanaged_local_dir not in unmanaged_group_edges:
-                                unmanaged_group_edges.append(unmanaged_local_dir)
-                            continue
-                        child = requirements_dep_file.canonicalized()
-                        group_edges = optional_group_graph.setdefault(
-                            node,
-                            {},
-                        ).setdefault(group_name, [])
-                        if child not in group_edges:
-                            group_edges.append(child)
-                        if child not in seen:
-                            queue.append(child)
-
         direct_nodes: list[PathWithExtras] = []
         direct_unmanaged_nodes: list[Path] = []
-        for effective_local_dep in effective_local_dependencies:
-            if effective_local_dep.use != "local":
-                continue
-            requirements_dep_file = _try_parse_local_dependency_requirement_file(
-                base_dir=node.path.parent,
-                local_dependency=effective_local_dep.local,
-            )
-            if requirements_dep_file is None:
-                unmanaged_local_dir = _unmanaged_installable_local_project_dir(
+        for group, scope in scoped_dependencies:
+            nodes: list[PathWithExtras] = []
+            unmanaged_nodes: list[Path] = []
+            for dep in scope.dependencies:
+                if dep.use != "local":
+                    continue
+                requirements_dep_file = _try_parse_local_dependency_requirement_file(
                     base_dir=node.path.parent,
-                    local_dependency=effective_local_dep.local,
+                    local_dependency=dep.local,
                 )
-                if (
-                    unmanaged_local_dir is not None
-                    and unmanaged_local_dir not in direct_unmanaged_nodes
-                ):
-                    direct_unmanaged_nodes.append(unmanaged_local_dir)
-                continue
-            child = requirements_dep_file.canonicalized()
-            if child not in direct_nodes:
-                direct_nodes.append(child)
-            if child not in seen:
-                queue.append(child)
-
-        graph[node] = direct_nodes
-        unmanaged_local_graph[node] = direct_unmanaged_nodes
+                if requirements_dep_file is None:
+                    unmanaged_dir = _unmanaged_installable_local_project_dir(
+                        base_dir=node.path.parent,
+                        local_dependency=dep.local,
+                    )
+                    if unmanaged_dir is not None:
+                        unmanaged_nodes.append(unmanaged_dir)
+                    continue
+                child = requirements_dep_file.canonicalized()
+                nodes.append(child)
+                if child not in seen:
+                    queue.append(child)
+            if group is None or group in selected_groups:
+                direct_nodes.extend(nodes)
+                direct_unmanaged_nodes.extend(unmanaged_nodes)
+            else:
+                if nodes:
+                    optional_group_graph.setdefault(node, {})[group] = list(
+                        dict.fromkeys(nodes),
+                    )
+                if unmanaged_nodes:
+                    optional_group_unmanaged_graph.setdefault(node, {})[group] = list(
+                        dict.fromkeys(unmanaged_nodes),
+                    )
+        graph[node] = list(dict.fromkeys(direct_nodes))
+        unmanaged_local_graph[node] = list(dict.fromkeys(direct_unmanaged_nodes))
 
     return LocalDependencyGraph(
         roots=roots,
@@ -1236,6 +1193,16 @@ def _extract_dependencies(  # noqa: PLR0912
     """
     platform_deps: PlatformDeps = {None: ({}, {})}
     selected = select_conda_like_requirements(entries, platforms)
+    for candidates in selected.values():
+        for candidate in candidates:
+            if candidate.requirements[0].marker:
+                msg = (
+                    "Pixi [pypi-dependencies] does not support arbitrary PEP 508 "
+                    f"markers on merged specs such as '{candidate.spec.name}'. "
+                    "Use UniDep platform selectors for OS/architecture conditions "
+                    "or export with `unidep pip` instead."
+                )
+                raise ValueError(msg)
     target_platforms = platforms or sorted(
         platform for platform in selected if platform is not None
     )
