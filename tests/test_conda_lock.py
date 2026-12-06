@@ -7,6 +7,7 @@ import shutil
 import sys
 import types
 import warnings
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
@@ -28,9 +29,27 @@ from unidep._conda_lock import (
 from unidep.utils import remove_top_comments
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from unidep.platform_definitions import CondaPip, Platform
 
 SKIPPED_KEY = "unidep.skipped_dependencies"
+
+
+@contextmanager
+def _ignore_conda_lock_import_warnings() -> Iterator[None]:
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            category=PendingDeprecationWarning,
+            module=r"conda_lock\..*",
+        )
+        warnings.filterwarnings(
+            "ignore",
+            message=r"path is deprecated\. Use files\(\) instead\.",
+            category=DeprecationWarning,
+        )
+        yield
 
 
 def _assert_custom_metadata(path: Path, expected: dict[str, str] | None) -> None:
@@ -38,12 +57,7 @@ def _assert_custom_metadata(path: Path, expected: dict[str, str] | None) -> None
     assert data["metadata"].get("custom_metadata") == expected
     if expected is None:
         assert "custom_metadata" not in data["metadata"]
-    with warnings.catch_warnings():
-        warnings.filterwarnings(
-            "ignore",
-            category=PendingDeprecationWarning,
-            module=r"conda_lock\..*",
-        )
+    with _ignore_conda_lock_import_warnings():
         try:
             from conda_lock.lockfile import parse_conda_lock_file
         except ImportError:  # Optional dependency; assert exact shape either way.
@@ -610,7 +624,6 @@ def test_conda_lock_rejects_forwarded_platform(
     solver.assert_not_called()
 
 
-@pytest.mark.filterwarnings("ignore::PendingDeprecationWarning:conda_lock")
 def test_conda_lock_only_platform_scoped_bootstrap_has_parseable_dependencies(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -629,10 +642,11 @@ def test_conda_lock_only_platform_scoped_bootstrap_has_parseable_dependencies(
         main()
     solver_input = tmp_path / "tmp.environment.yaml"
     assert YAML(typ="safe").load(solver_input)["dependencies"] == ["pip", {}]
-    try:
-        from conda_lock.src_parser.environment_yaml import parse_environment_file
-    except ImportError:  # Optional dependency; assert the wire format either way.
-        return
+    with _ignore_conda_lock_import_warnings():
+        try:
+            from conda_lock.src_parser.environment_yaml import parse_environment_file
+        except ImportError:  # Optional dependency; assert the wire format either way.
+            return
     spec = parse_environment_file(solver_input, list(platforms), mapping_url="")
     assert {
         target: [dep.name for dep in deps] for target, deps in spec.dependencies.items()
