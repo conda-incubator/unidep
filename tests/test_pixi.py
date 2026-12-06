@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import textwrap
 from itertools import permutations
 from pathlib import Path
@@ -10,16 +11,15 @@ from typing import Any
 
 import pytest
 
-try:
+if sys.version_info >= (3, 11):
     import tomllib
-except ImportError:  # pragma: no cover
+else:
     import tomli as tomllib
 
 from unidep._conflicts import VersionConflictError
 from unidep._dependencies_parsing import DependencyEntry, DependencyOrigin
 from unidep._pixi import (
     _add_single_file_optional_environments,
-    _collect_transitive_nodes,
     _derive_feature_names,
     _discover_local_dependency_graph,
     _editable_dependency_path,
@@ -2679,13 +2679,21 @@ def test_parse_direct_requirements_for_node_extras(
     assert parsed.optional_dependencies == {}
 
 
-def test_collect_transitive_nodes_deduplicates_seen_nodes(tmp_path: Path) -> None:
-    """Transitive collection should skip already-seen nodes in cyclic graphs."""
-    req_a = PathWithExtras(tmp_path / "a" / "requirements.yaml", [])
-    req_b = PathWithExtras(tmp_path / "b" / "requirements.yaml", [])
-    graph = {req_a: [req_b, req_b], req_b: [req_a]}
-    collected = _collect_transitive_nodes(req_a, graph)
-    assert collected == [req_b, req_a]
+def test_pixi_local_scope_deduplicates_nodes_in_cycles(tmp_path: Path) -> None:
+    """A scope walk visits each node once and does not include its own root."""
+    for directory in ("a", "b"):
+        (tmp_path / directory).mkdir()
+    req_a = _write_file(
+        tmp_path / "a" / "requirements.yaml",
+        "local_dependencies: [../b, ../b]\n",
+    )
+    req_b = _write_file(
+        tmp_path / "b" / "requirements.yaml",
+        "local_dependencies: [../a]\n",
+    )
+    graph = _discover_local_dependency_graph([req_a])
+    assert graph.discovered == [PathWithExtras(req_a, []), PathWithExtras(req_b, [])]
+    assert graph.graph == {PathWithExtras(req_a, []): [PathWithExtras(req_b, [])]}
 
 
 def test_pixi_with_build_string(tmp_path: Path) -> None:
@@ -3344,10 +3352,10 @@ def test_pixi_single_file_env_name_collision(tmp_path: Path) -> None:
     assert len(env_feature_lists) == 2
 
 
-def test_pixi_discover_graph_skips_non_list_optional_group(
+def test_pixi_discover_graph_rejects_non_list_optional_group(
     tmp_path: Path,
 ) -> None:
-    """Cover optional group dep that is not a list."""
+    """Malformed optional groups fail before graph discovery."""
     req = _write_file(
         tmp_path / "requirements.yaml",
         """\
@@ -3359,9 +3367,11 @@ def test_pixi_discover_graph_skips_non_list_optional_group(
           - linux-64
         """,
     )
-    result = _discover_local_dependency_graph([req])
-    assert len(result.roots) == 1
-    assert not result.optional_group_graph
+    with pytest.raises(
+        ValueError,
+        match="bad_group.*requirements.yaml.*must be a list",
+    ):
+        _discover_local_dependency_graph([req])
 
 
 def test_pixi_discover_graph_skips_non_local_optional_dep(
@@ -3623,3 +3633,116 @@ def test_pixi_monorepo_optional_aggregator_transitive_deps_in_env(
     assert "lib" in app_extras_env, (
         f"transitive dep 'lib' missing from app-extras env: {app_extras_env}"
     )
+
+
+@pytest.mark.parametrize("platforms", ["", 'platforms = ["linux-64"]'])
+def test_pixi_rejects_pep508_marked_project_dependencies(
+    tmp_path: Path,
+    platforms: str,
+) -> None:
+    project = _write_file(
+        tmp_path / "pyproject.toml",
+        f"""\
+        [project]
+        dependencies = [
+            "importlib-metadata<5; python_version < '3.10'",
+            "importlib-metadata>=8; python_version >= '3.10'",
+        ]
+        [tool.unidep]
+        project_dependency_handling = "pip-only"
+        {platforms}
+        """,
+    )
+    output = tmp_path / "pixi.toml"
+    with pytest.raises(
+        ValueError,
+        match=r"Pixi \[pypi-dependencies\].*PEP 508.*importlib-metadata.*unidep pip",
+    ):
+        generate_pixi_toml(project, output_file=output)
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("multi_file", [False, True])
+def test_pixi_unmanaged_transitive_local_dependencies_stay_in_their_scope(
+    tmp_path: Path,
+    *,
+    multi_file: bool,
+) -> None:
+    app, other = _setup_app_lib_other(tmp_path, "- ../lib\n")
+    (tmp_path / "base").mkdir()
+    app.write_text(app.read_text() + "local_dependencies: [../base]\n")
+    _write_file(
+        tmp_path / "base" / "requirements.yaml",
+        "local_dependencies: [../base-pkg]\n",
+    )
+    child = tmp_path / "lib" / "requirements.yaml"
+    child.write_text(child.read_text() + "local_dependencies: [../dev-pkg]\n")
+    for package in ("base-pkg", "dev-pkg"):
+        (tmp_path / package).mkdir()
+        _write_file(
+            tmp_path / package / "setup.py",
+            f"from setuptools import setup\nsetup(name='{package}')\n",
+        )
+    paths = (app, other) if multi_file else (app,)
+    data = _generate_and_load(tmp_path / "pixi.toml", *paths)
+    if multi_file:
+        by_feature = data["feature"]
+        base_packages = {
+            name
+            for feature in data["environments"]["default"]
+            for name in by_feature[feature].get("pypi-dependencies", {})
+        }
+        dev_packages = {
+            name
+            for feature in data["environments"]["app-dev"]
+            for name in by_feature[feature].get("pypi-dependencies", {})
+        }
+    else:
+        base_packages = set(data["pypi-dependencies"])
+        dev_packages = base_packages | set(data["feature"]["dev"]["pypi-dependencies"])
+    assert base_packages == {"base_pkg"}
+    assert dev_packages == {"base_pkg", "dev_pkg"}
+
+
+def test_pixi_optional_local_override_does_not_leak_to_other_roots(
+    tmp_path: Path,
+) -> None:
+    app, other = _setup_app_lib_other(tmp_path, "- ../lib\n")
+    child = tmp_path / "lib" / "requirements.yaml"
+    child.write_text(
+        child.read_text() + "local_dependencies: [{local: ../vendor, use: skip}]\n",
+    )
+    other.write_text(other.read_text() + "local_dependencies: [../vendor]\n")
+    (tmp_path / "vendor").mkdir()
+    _write_file(
+        tmp_path / "vendor" / "requirements.yaml",
+        "dependencies: [vendor-runtime]\n",
+    )
+
+    data = _generate_and_load(tmp_path / "pixi.toml", app, other)
+    assert set(data["environments"]["default"]) == {"app", "other", "vendor"}
+    assert set(data["environments"]["app-dev"]) == {"app", "lib"}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_pixi_base_override_applies_to_other_roots_regardless_of_order(
+    tmp_path: Path,
+    *,
+    reverse: bool,
+) -> None:
+    app, other = _setup_app_lib_other(tmp_path, "- pytest\n")
+    app.write_text(app.read_text() + "local_dependencies: [../lib]\n")
+    child = tmp_path / "lib" / "requirements.yaml"
+    child.write_text(child.read_text() + "local_dependencies: [../vendor]\n")
+    (tmp_path / "vendor").mkdir()
+    _write_file(
+        tmp_path / "vendor" / "requirements.yaml",
+        "dependencies: [vendor-runtime]\n",
+    )
+    other.write_text(
+        other.read_text() + "local_dependencies: [{local: ../vendor, use: skip}]\n",
+    )
+    roots = (other, app) if reverse else (app, other)
+
+    data = _generate_and_load(tmp_path / "pixi.toml", *roots)
+    assert set(data["environments"]["default"]) == {"app", "lib", "other"}

@@ -6,12 +6,13 @@ import shutil
 import textwrap
 from typing import TYPE_CHECKING
 
+import pytest
+
+from unidep._conflicts import VersionConflictError
 from unidep._setuptools_integration import _deps, get_python_dependencies
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    import pytest
 
 
 def test_build_with_pypi_alternatives(
@@ -95,7 +96,7 @@ def test_build_with_pypi_alternatives(
 
     assert "numpy" in deps.dependencies
     # Should use PyPI alternative since local path doesn't exist
-    assert "company-local-dep==1.0.0" in deps.dependencies
+    assert "company-local-dep ==1.0.0" in deps.dependencies
     assert not any("file://" in dep for dep in deps.dependencies)
 
 
@@ -239,7 +240,7 @@ def test_skip_local_deps_env_var_emits_pypi_fallback_for_wheel_metadata(
         for dependency in _deps(project / "pyproject.toml").dependencies
     )
 
-    assert "Requires-Dist: core-pkg>=1.0" in metadata
+    assert "Requires-Dist: core-pkg >=1.0" in metadata
     assert "core-helper" not in metadata
     assert "file://" not in metadata
 
@@ -307,3 +308,16 @@ def test_use_pypi_entries_not_readded(tmp_path: Path) -> None:
         dep.replace(" ", "") == "company-pypi-dep==2.0" for dep in deps.dependencies
     )
     assert not any("pypi-dep @ file://" in dep for dep in deps.dependencies)
+
+
+def test_pypi_fallback_is_filtered_and_reconciled(tmp_path: Path) -> None:
+    path = tmp_path / "requirements.yaml"
+    path.write_text(
+        textwrap.dedent("""\
+        dependencies: [{pip: pkg <2}]
+        local_dependencies: [{local: ./missing, pypi: pkg>=2}]
+        """),
+    )
+    with pytest.raises(VersionConflictError, match="Contradictory version pinnings"):
+        get_python_dependencies(path)
+    assert get_python_dependencies(path, skip_dependencies=["pkg"]).dependencies == []

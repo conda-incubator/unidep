@@ -6,8 +6,11 @@ import textwrap
 from typing import TYPE_CHECKING, Literal
 
 import pytest
+from packaging.requirements import Requirement
 
+from unidep._conda_env import create_conda_env_specification
 from unidep._dependencies_parsing import _add_project_dependencies, parse_requirements
+from unidep._setuptools_integration import filter_python_dependencies
 from unidep.platform_definitions import Spec
 
 if TYPE_CHECKING:
@@ -130,3 +133,57 @@ def test_project_dependency_handling_in_pyproject_toml(
     else:
         assert project_dependency_handling == "ignore"
     assert requirements.requirements == expected
+
+
+@pytest.mark.parametrize("handling", ["same-name", "pip-only"])
+def test_project_markers_stay_in_pip_and_merge_with_platform_selectors(
+    tmp_path: Path,
+    handling: str,
+) -> None:
+    path = tmp_path / "pyproject.toml"
+    path.write_text(
+        textwrap.dedent(f"""\
+        [project]
+        dependencies = [
+            "importlib-metadata; python_version < '3.10'",
+            "importlib-metadata>=8; python_version < '3.10'",
+            "importlib-metadata<5; python_version >= '3.10'",
+        ]
+        [tool.unidep]
+        platforms = ["linux-64", "osx-arm64"]
+        project_dependency_handling = "{handling}"
+        dependencies = [{{pip = "os-helper; python_version < '3.10' or python_version == '4.0':osx"}}]
+        """),
+    )
+    parsed = parse_requirements(path)
+    assert all(entry.conda is None for entry in parsed.dependency_entries)
+    python_deps = filter_python_dependencies(
+        parsed.dependency_entries,
+        parsed.platforms,
+    )
+    env_spec = create_conda_env_specification(
+        parsed.dependency_entries,
+        [],
+        parsed.platforms,
+    )
+    assert not env_spec.conda
+    assert sorted(env_spec.pip) == python_deps
+    assert len(python_deps) == 3
+    helper = next(
+        Requirement(dep) for dep in python_deps if dep.startswith("os-helper")
+    )
+    assert helper.marker is not None
+    assert helper.marker.evaluate(
+        {
+            "python_version": "3.9",
+            "sys_platform": "darwin",
+            "platform_machine": "arm64",
+        },
+    )
+    assert not helper.marker.evaluate(
+        {
+            "python_version": "3.9",
+            "sys_platform": "linux",
+            "platform_machine": "x86_64",
+        },
+    )

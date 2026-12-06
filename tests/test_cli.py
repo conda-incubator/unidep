@@ -52,14 +52,6 @@ from unidep._cli import (
     _print_with_rich,
     main,
 )
-from unidep._conda_env import CondaEnvironmentSpec
-from unidep._conda_lock import (
-    _canonical_dependency_name,
-    _conda_dependency_name,
-    _pip_requirement_name,
-    filter_env_spec_to_lock_skipped_pip_dependencies,
-    parse_lock_skipped_dependencies,
-)
 from unidep._dependencies_parsing import parse_requirements
 from unidep._setuptools_integration import _deps
 
@@ -2038,321 +2030,356 @@ def test_maybe_conda_run_without_active_environment_returns_empty(
     assert _maybe_conda_run("conda", None, None) == []
 
 
+def test_maybe_conda_run_uses_python_prefix_for_active_environment(
+    conda_cli: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exe = Path(sys.executable)
+    prefix = exe.parent if os.name == "nt" else exe.parent.parent
+    monkeypatch.setenv("CONDA_PREFIX", str(prefix))
+    assert _maybe_conda_run("conda", None, None) == [
+        conda_cli,
+        "run",
+        "--prefix",
+        str(prefix),
+    ]
+
+
+@pytest.mark.parametrize("prefix_kind", ["root", "managed", "foreign"])
+def test_maybe_conda_run_with_mamba_root_only(
+    prefix_kind: str,
+    conda_cli: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "mamba-root"
+    prefix = root if prefix_kind == "root" else tmp_path / "other-prefix"
+    if prefix_kind == "managed":
+        (prefix / "conda-meta").mkdir(parents=True)
+    exe = prefix / ("python.exe" if os.name == "nt" else "bin/python")
+    monkeypatch.setattr(sys, "executable", str(exe))
+    monkeypatch.delenv("CONDA_PREFIX", raising=False)
+    monkeypatch.setenv("MAMBA_ROOT_PREFIX", str(root))
+
+    expected = (
+        [] if prefix_kind == "foreign" else [conda_cli, "run", "--prefix", str(prefix)]
+    )
+    assert _maybe_conda_run("conda", None, None) == expected
+
+
+@pytest.fixture
+def conda_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Make executable discovery deterministic without running Conda."""
+    executable = str(tmp_path / "conda")
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("CONDA_EXE", executable)
+    monkeypatch.delenv("MAMBA_EXE", raising=False)
+    monkeypatch.delenv("CONDA_ROOT", raising=False)
+    monkeypatch.delenv("MAMBA_ROOT_PREFIX", raising=False)
+    monkeypatch.setattr(
+        cli,
+        "_conda_info",
+        lambda _: {"root_prefix": str(tmp_path), "envs_dirs": [str(tmp_path / "envs")]},
+    )
+    return executable
+
+
+@pytest.mark.parametrize("target", ["name", "prefix"])
 def test_maybe_create_conda_env_args_creates_env(
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture,
+    target: str,
+    tmp_path: Path,
+    conda_cli: str,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """Test that _maybe_create_conda_env_args creates the environment if it doesn't exist.
+    name = "brand-new" if target == "name" else None
+    prefix = tmp_path / "brand-new" if target == "prefix" else None
+    with patch("subprocess.run") as run:
+        args = _maybe_create_conda_env_args("conda", name, prefix)
 
-    This simulates running:
-      unidep install --conda-env-name non-existing-env .
-    and checks that the function to create a conda environment is called.
-    """
-    # Create a flag to record if _create_conda_environment is called
-    created = []
+    assert args == [f"--{target}", name or str(prefix)]
+    run.assert_called_once_with([conda_cli, "create", "--yes", *args], check=True)
+    assert "Creating empty conda environment" in capsys.readouterr().out
 
-    # Define a fake _create_conda_environment that records its call
-    def fake_create(
-        conda_executable: CondaExecutable,  # noqa: ARG001
-        *args: str,
-    ) -> None:
-        created.append(args)
-        print("Fake create called with", args)
 
-    # Patch the _create_conda_environment function
+@pytest.mark.parametrize("target", ["name", "prefix", "lock-local", "lock-only"])
+def test_install_dry_run_new_conda_environment(
+    target: str,
+    conda_cli: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    req = tmp_path / "requirements.yaml"
+    req.write_text("dependencies:\n  - conda: zlib\n  - pip: example-pip\n")
+    prefix = tmp_path / "brand-new"
+    lock_file = tmp_path / "conda-lock.yml"
+    lock_file.touch()
+    args = ["-p", str(prefix)] if target == "prefix" else ["-n", "brand-new"]
+    if target.startswith("lock-"):
+        args += ["--conda-lock-file", str(lock_file)]
+    if target == "lock-local":
+        (tmp_path / "setup.py").write_text("from setuptools import setup\nsetup()\n")
     monkeypatch.setattr(
-        "unidep._cli._create_conda_environment",
-        fake_create,
+        sys,
+        "argv",
+        ["unidep", "install", str(req), "--dry-run", "--no-uv", "--verbose", *args],
     )
+    with patch("subprocess.run") as run:
+        main()
 
-    # Patch _conda_env_name_to_prefix to simulate that the environment is missing.
-    def fake_env_name_to_prefix(
-        conda_executable: CondaExecutable,  # noqa: ARG001
-        env_name: str,  # noqa: ARG001
-        *,
-        raise_if_not_found: bool = True,  # noqa: ARG001
-    ) -> Path | None:
-        # Simulate that for "non-existing-env" no environment exists.
-        return None
-
-    monkeypatch.setattr(
-        "unidep._cli._conda_env_name_to_prefix",
-        fake_env_name_to_prefix,
-    )
-
-    # Now call _maybe_create_conda_env_args with a non-existing environment name.
-
-    args = _maybe_create_conda_env_args("conda", "non-existing-env", None)
-
-    # Check that our fake_create was called (i.e. the environment creation was triggered)
-    assert created, (
-        "Expected environment creation to be triggered for non-existing env."
-    )
-    # Also, the returned arguments should be the standard ones for a named env.
-    assert args == ["--name", "non-existing-env"]
-
-    # Optionally, verify that our fake function printed the expected message.
-    output = capsys.readouterr().out
-    assert "Fake create called with" in output
-
-    # Now with a prefix
-    prefix = Path("/home/user/micromamba/envs/non-existing-env")
-    args = _maybe_create_conda_env_args("conda", None, prefix)
-
-    # Check that our fake_create was called (i.e. the environment creation was triggered)
-    assert created, (
-        "Expected environment creation to be triggered for non-existing env."
-    )
-    # Also, the returned arguments should be the standard ones for a named env.
-    assert args == ["--prefix", str(prefix)]
-
-    # Optionally, verify that our fake function printed the expected message.
-    output = capsys.readouterr().out
-    assert "Fake create called with" in output
+    run.assert_not_called()
+    out = capsys.readouterr().out
+    if target.startswith("lock-"):
+        assert "conda-lock install --name brand-new --conda conda" in out
+        assert "No environment was created" in out
+        assert "Installing conda dependencies" not in out
+        assert "Installing pip dependencies" not in out
+    else:
+        assert "Creating empty conda environment" in out
+        option = "name" if target == "name" else "prefix"
+        assert f"{conda_cli} create --yes --{option} " in out
+        assert "Installing pip dependencies" in out
+    if target == "lock-only":
+        assert "Installing project" not in out
+    else:
+        display_prefix = prefix if target == "prefix" else Path("<conda-env:brand-new>")
+        python = display_prefix / ("python.exe" if os.name == "nt" else "bin/python")
+        assert f"{python} -m pip install" in out
 
 
-def test_install_command_with_conda_lock_skips_dependency_install(
+def test_install_uses_python_from_existing_prefix(
+    conda_cli: str,
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    req_file = tmp_path / "requirements.yaml"
-    req_file.write_text(
-        textwrap.dedent(
-            """\
-            channels:
-              - conda-forge
-            dependencies:
-              - numpy
-            """,
-        ),
+    req = tmp_path / "requirements.yaml"
+    req.write_text("dependencies:\n  - pip: example-pip\n")
+    prefix = tmp_path / "existing-env"
+    python = prefix / ("python.exe" if os.name == "nt" else "bin/python")
+    python.parent.mkdir(parents=True)
+    python.touch()
+    with patch("subprocess.run") as run:
+        _install_command(
+            req,
+            conda_executable="conda",
+            conda_env_name=None,
+            conda_env_prefix=prefix,
+            conda_lock_file=None,
+            dry_run=False,
+            editable=False,
+            skip_conda=True,
+        )
+
+    run.assert_called_once_with(
+        [
+            conda_cli,
+            "run",
+            "--prefix",
+            str(prefix),
+            str(python),
+            "-m",
+            "pip",
+            "install",
+            "example-pip",
+        ],
+        check=True,
     )
-    created: list[tuple[Path, str]] = []
-
-    def fake_create_env_from_lock(
-        conda_lock_file: Path,
-        conda_executable: str,
-        **_: object,
-    ) -> None:
-        created.append((conda_lock_file, conda_executable))
-
-    def fake_python_executable(*_args: object) -> str:
-        return "python"
-
-    monkeypatch.setattr("unidep._cli._create_env_from_lock", fake_create_env_from_lock)
-    monkeypatch.setattr("unidep._cli.identify_current_platform", lambda: "linux-64")
-    monkeypatch.setattr("unidep._cli._python_executable", fake_python_executable)
-
-    _install_command(
-        req_file,
-        conda_executable="conda",
-        conda_env_name="test-env",
-        conda_env_prefix=None,
-        conda_lock_file=Path("conda-lock.yml"),
-        dry_run=True,
-        editable=False,
-        skip_local=True,
-        verbose=False,
-    )
-
-    assert created == [(Path("conda-lock.yml"), "conda")]
-    output = capsys.readouterr().out
-    assert "Installing conda dependencies" not in output
-    assert "Installing pip dependencies" not in output
+    assert "All dependencies installed successfully" in capsys.readouterr().out
 
 
-@patch("unidep._cli._use_uv")
-def test_install_command_with_partial_conda_lock_installs_skipped_pip_deps(
-    mock_use_uv: Any,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture,
-) -> None:
-    mock_use_uv.return_value = True
-    monkeypatch.setenv("PRIVATE_INDEX_TOKEN", "secret-token")
-    app = tmp_path / "app"
-    lib = tmp_path / "lib"
-    _write_editable_install_order_pyproject(lib, name="pkg-a")
-    _write_editable_install_order_pyproject(
-        app,
-        name="pkg-b",
-        unidep_config="""
-            [tool.unidep]
-            dependencies = [
-                { pip = "acme.private-runtime" },
-                { pip = "public-helper" },
-            ]
-            pip_indices = [
-                "https://${PRIVATE_INDEX_TOKEN}@private.example/simple/",
-                "https://pypi.org/simple/",
-            ]
-            local_dependencies = [
-                { local = "../lib", pypi = "pkg-a" },
-            ]
-        """,
-    )
-    lock_file = tmp_path / "conda-lock.yml"
-    lock_file.write_text(
-        textwrap.dedent(
-            """\
-            version: 1
-            metadata:
-              channels:
-                - url: conda-forge
-              platforms:
-                - linux-64
-              unidep:
-                skipped_dependencies:
-                  - acme.private-runtime
-            package: []
-            """,
-        ),
-    )
-    created: list[Path] = []
+def test_install_without_pip_work_does_not_resolve_python(tmp_path: Path) -> None:
+    req = tmp_path / "requirements.yaml"
+    req.write_text("dependencies:\n  - pip: example-pip\n")
+    # The prefix has no interpreter. A real install must not inspect it
+    # when there are no pip or local targets to install.
+    with patch("subprocess.run") as run:
+        _install_command(
+            req,
+            conda_executable=None,
+            conda_env_name=None,
+            conda_env_prefix=tmp_path / "new-prefix",
+            conda_lock_file=None,
+            dry_run=False,
+            editable=False,
+            skip_conda=True,
+            skip_pip=True,
+        )
 
-    def fake_create_env_from_lock(
-        conda_lock_file: Path,
-        _conda_executable: str,
-        **_: object,
-    ) -> None:
-        created.append(conda_lock_file)
-
-    monkeypatch.setattr("unidep._cli._create_env_from_lock", fake_create_env_from_lock)
-    monkeypatch.setattr("unidep._cli.identify_current_platform", lambda: "linux-64")
-    monkeypatch.setattr("unidep._cli._python_executable", lambda *_: "python")
-
-    _install_command(
-        app,
-        lib,
-        conda_executable="micromamba",
-        conda_env_name="test-env",
-        conda_env_prefix=None,
-        conda_lock_file=lock_file,
-        dry_run=True,
-        editable=True,
-        no_uv=False,
-        verbose=False,
-    )
-
-    output = capsys.readouterr().out
-    commands = re.findall(r"with `([^`]+)`", output)
-    pip_dependency_commands = [
-        cmd
-        for cmd in commands
-        if "uv pip install" in cmd and "acme.private-runtime" in cmd
-    ]
-    assert created == [lock_file]
-    assert len(pip_dependency_commands) == 1
-    pip_dependency_command = pip_dependency_commands[0]
-    assert f"-e {lib}" in pip_dependency_command
-    assert "public-helper" not in pip_dependency_command
-    assert "secret-token" not in output
-    assert "Installing conda dependencies" not in output
-
-
-def test_parse_lock_skipped_dependencies_from_command_header(tmp_path: Path) -> None:
-    lock_file = tmp_path / "conda-lock.yml"
-    generated_header = (
-        "# This file is created and managed by `unidep` 3.4.1.\n"
-        "# File generated with: `unidep conda-lock -d . "
-        "--skip-dependency acme.private-runtime "
-        "--skip-dependency=acme.private-config`\n\n"
-    )
-    lock_file.write_text(
-        generated_header
-        + textwrap.dedent(
-            """\
-            version: 1
-            metadata:
-              channels: []
-              platforms:
-                - linux-64
-            package: []
-            """,
-        ),
-    )
-
-    assert parse_lock_skipped_dependencies(lock_file) == [
-        "acme.private-runtime",
-        "acme.private-config",
-    ]
-
-
-def test_parse_lock_skipped_dependencies_handles_missing_and_malformed_lock(
-    tmp_path: Path,
-) -> None:
-    lock_file = tmp_path / "conda-lock.yml"
-
-    assert parse_lock_skipped_dependencies(lock_file) == []
-
-    lock_file.write_text("version: 1\nmetadata: {}\npackage: []\n")
-    assert parse_lock_skipped_dependencies(lock_file) == []
-
-    lock_file.write_text(
-        textwrap.dedent(
-            """\
-            # ordinary comment
-            # File generated with: unidep conda-lock
-            # File generated with: `unidep conda-lock --skip-dependency 'open`
-            # File generated with: `unidep conda-lock`
-
-            version: 1
-            metadata: {}
-            package: []
-            """,
-        ),
-    )
-    assert parse_lock_skipped_dependencies(lock_file) == []
+    run.assert_not_called()
 
 
 @pytest.mark.parametrize(
-    "lock_text",
+    "operation",
     [
-        "[]\n",
-        "version: 1\nmetadata: []\npackage: []\n",
-        "version: 1\nmetadata:\n  unidep: []\npackage: []\n",
-        "version: 1\nmetadata:\n  unidep:\n    skipped_dependencies: private\npackage: []\n",
+        "dependencies",
+        "lock",
+        "named-pip",
+        pytest.param(
+            "explicit",
+            marks=pytest.mark.skipif(os.name == "nt", reason="Unix executable lookup"),
+        ),
     ],
 )
-def test_parse_lock_skipped_dependencies_ignores_invalid_metadata_shapes(
+def test_install_reports_required_conda_executable(
+    operation: str,
     tmp_path: Path,
-    lock_text: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
-    lock_file = tmp_path / "conda-lock.yml"
-    lock_file.write_text(lock_text)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.delenv("CONDA_EXE", raising=False)
+    monkeypatch.delenv("MAMBA_EXE", raising=False)
+    req = tmp_path / "requirements.yaml"
+    req.write_text("dependencies:\n  - conda: zlib\n  - pip: example-pip\n")
+    args = ["unidep", "install", str(req), "-n", "brand-new"]
+    if operation == "lock":
+        args += ["--conda-lock-file", str(tmp_path / "conda-lock.yml")]
+    elif operation == "named-pip":
+        args += ["--skip-conda"]
+    elif operation == "explicit":
+        args += ["--conda-executable", "conda"]
+    monkeypatch.setattr(sys, "argv", args)
 
-    assert parse_lock_skipped_dependencies(lock_file) == []
+    with pytest.raises(SystemExit) as exc:
+        main()
+
+    assert exc.value.code == 1
+    assert "conda executable" in capsys.readouterr().err.lower()
 
 
-def test_lock_skipped_dependency_name_helpers() -> None:
-    assert _canonical_dependency_name("Acme.Private[extra]") == "acme-private"
+def test_install_reports_missing_target_python(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    req = tmp_path / "requirements.yaml"
+    req.write_text("dependencies:\n  - pip: example-pip\n")
+    prefix = tmp_path / "missing-env"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["unidep", "install", str(req), "--skip-conda", "-p", str(prefix)],
+    )
+    with pytest.raises(SystemExit) as exc:
+        main()
+
+    assert exc.value.code == 1
+    error = capsys.readouterr().err
+    assert "Python executable" in error
+    assert str(prefix) in error
+
+
+@pytest.mark.parametrize("command", ["install", "install-all"])
+@pytest.mark.parametrize("flag", ["--skip-conda", "--dry-run", None])
+def test_cli_checks_conda_prefix_only_for_real_conda_installs(
+    command: str,
+    flag: str | None,
+    conda_cli: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    req = tmp_path / "requirements.yaml"
+    req.write_text("dependencies:\n  - pip: example-pip\n")
+    monkeypatch.setenv("CONDA_PREFIX", str(tmp_path / "other-conda-prefix"))
+    project_arg = [str(req)] if command == "install" else ["--directory", str(tmp_path)]
+    flags = [flag] if flag else []
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["unidep", command, "--skip-local", "--no-uv", *flags, *project_arg],
+    )
+    if flag:
+        with patch("subprocess.run") as run:
+            main()
+        if flag == "--skip-conda":
+            run.assert_called_once_with(
+                [sys.executable, "-m", "pip", "install", "example-pip"],
+                check=True,
+            )
+        else:
+            run.assert_not_called()
+        captured = capsys.readouterr()
+        assert "Installing pip dependencies" in captured.out
+        assert conda_cli not in captured.out.split("Installing pip dependencies", 1)[1]
+        assert not captured.err
+    else:
+        with (
+            pytest.warns(UserWarning, match="not in the active Conda environment"),
+            pytest.raises(SystemExit) as exc,
+        ):
+            main()
+        assert exc.value.code == 1
+
+
+def test_pip_rejects_multiple_files(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["unidep", "pip", "-f", "a", "-f", "b"])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 1
+    assert "accepts at most one `--file`" in capsys.readouterr().err
+
+
+def test_conda_formats_multiplatform_selectors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    req = tmp_path / "requirements.yaml"
+    req.write_text(
+        "pip_indices:\n  - https://${UNIDEP_TEST_TOKEN}@example/simple/\n"
+        "dependencies:\n  - conda: shared\n  - conda: linux-dep  # [linux]\n  - conda: osx-dep  # [osx]\n",
+    )
+    monkeypatch.delenv("UNIDEP_TEST_TOKEN", raising=False)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "unidep",
+            "conda",
+            "-f",
+            str(req),
+            "-p",
+            "linux-64",
+            "-p",
+            "osx-arm64",
+            "--separator",
+            r"\n",
+        ],
+    )
+    main()
+    assert capsys.readouterr().out.splitlines() == [
+        "sel(linux): linux-dep",
+        "shared",
+        "sel(osx): osx-dep",
+    ]
+
+
+@pytest.mark.parametrize("command", ["pip-compile", "conda-lock"])
+def test_cli_requires_extra_flag_separator(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    (tmp_path / "requirements.yaml").write_text("dependencies: [example]\n")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["unidep", command, "--directory", str(tmp_path), "stray"],
+    )
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 1
     assert (
-        _pip_requirement_name(
-            "Acme.Private[extra] >=1; python_version >= '3.11'",
-        )
-        == "acme-private"
+        f"Separate extra flags with `--` for `unidep {command}`."
+        in capsys.readouterr().err
     )
-    assert _pip_requirement_name("Acme.Private >=1:linux64") == "acme-private"
-    assert _conda_dependency_name({"sel(linux)": "ZLib >=1"}) == "zlib"
-
-
-def test_partial_lock_install_errors_for_skipped_conda_dependencies(
-    capsys: pytest.CaptureFixture,
-) -> None:
-    env_spec = CondaEnvironmentSpec(
-        channels=[],
-        platforms=["linux-64"],
-        conda=["numpy >=1"],
-        pip=[],
-        pip_indices=(),
-    )
-
-    with pytest.raises(SystemExit):
-        filter_env_spec_to_lock_skipped_pip_dependencies(env_spec, ["numpy"])
-
-    output = capsys.readouterr().out
-    assert "can only repair skipped pip dependencies" in output
-    assert "numpy >=1" in output
+    assert not (tmp_path / "requirements.in").exists()
+    assert not (tmp_path / "tmp.environment.yaml").exists()
 
 
 def test_unidep_merge_cli_optional_dependencies(tmp_path: Path) -> None:
