@@ -1,3 +1,3 @@
 """unidep - Unified Conda and Pip requirements management."""
 
-__version__ = "2.1.0"
+__version__ = "3.5.0"

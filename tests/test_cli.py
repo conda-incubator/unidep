@@ -7,35 +7,53 @@ import platform
 import re
 import shutil
 import subprocess
+import sys
 import textwrap
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Generator
+from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest
+
+if TYPE_CHECKING:
+    from collections.abc import Generator
 
 try:
     import tomllib
 except ImportError:  # pragma: no cover
     import tomli as tomllib
 
+import unidep._cli as cli
 from unidep._cli import (
     CondaExecutable,
     _capitalize_dir,
+    _check_conda_prefix,
+    _collect_available_optional_dependency_groups,
+    _collect_selected_conda_like_platforms,
+    _conda_dependencies_with_required_pip,
     _conda_env_list,
+    _conda_info,
     _conda_root_prefix,
     _find_windows_path,
+    _flatten_selected_dependency_entries,
+    _get_conda_executable,
     _identify_conda_executable,
     _install_all_command,
     _install_command,
     _maybe_conda_run,
     _maybe_create_conda_env_args,
     _merge_command,
+    _merge_optional_dependency_extras,
     _pip_compile_command,
+    _pip_install_local_arguments,
     _pip_subcommand,
     _print_versions,
+    _print_with_rich,
+    main,
 )
+from unidep._dependencies_parsing import parse_requirements
+from unidep._setuptools_integration import _deps
 
 REPO_ROOT = Path(__file__).parent.parent
 
@@ -114,8 +132,11 @@ def test_unidep_install_dry_run(project: str) -> None:
     # Check the output
     assert result.returncode == 0, "Command failed to execute successfully"
     if project in ("setup_py_project", "setuptools_project"):
+        assert "◆ Installing conda dependencies..." in result.stdout
         assert "📦 Installing conda dependencies with" in result.stdout
+    assert "◆ Installing pip dependencies..." in result.stdout
     assert "📦 Installing pip dependencies with" in result.stdout
+    assert "◆ Installing project..." in result.stdout
     assert "📦 Installing project with" in result.stdout
 
 
@@ -132,11 +153,445 @@ def test_install_all_command(capsys: pytest.CaptureFixture) -> None:
         verbose=False,
     )
     captured = capsys.readouterr()
+    assert "◆ Installing conda dependencies..." in captured.out
     assert "Installing conda dependencies" in captured.out
+    assert "◆ Installing pip dependencies..." in captured.out
     assert "Installing pip dependencies" in captured.out
+    assert "◆ Installing project..." in captured.out
     projects = [REPO_ROOT / "example" / p for p in EXAMPLE_PROJECTS]
     pkgs = " ".join([f"-e {p}" for p in sorted(projects)])
     assert f"pip install --no-deps {pkgs}`" in captured.out
+
+
+def test_install_command_prints_phase_before_command_when_running_pip(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "requirements.yaml").write_text(
+        textwrap.dedent(
+            """\
+            dependencies:
+              - pip: markdown-code-runner
+            """,
+        ),
+    )
+
+    with patch("unidep._cli.subprocess.run"):
+        _install_command(
+            project,
+            conda_executable="micromamba",
+            conda_env_name=None,
+            conda_env_prefix=None,
+            conda_lock_file=None,
+            dry_run=False,
+            editable=False,
+            skip_local=True,
+            skip_conda=True,
+            no_uv=True,
+            verbose=False,
+        )
+
+    output = capsys.readouterr().out
+    assert output.index("◆ Installing pip dependencies...") < output.index(
+        "📦 Installing pip dependencies with",
+    )
+
+
+def test_install_command_installs_pip_when_target_env_needs_pip(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "requirements.yaml").write_text(
+        textwrap.dedent(
+            """\
+            channels:
+              - conda-forge
+            dependencies:
+              - pip: markdown-code-runner
+            """,
+        ),
+    )
+
+    with (
+        patch("unidep._cli._get_conda_executable", return_value="micromamba"),
+        patch(
+            "unidep._cli._maybe_create_conda_env_args",
+            return_value=["--name", "new-env"],
+        ),
+        patch(
+            "unidep._cli._python_executable",
+            return_value="/opt/micromamba/envs/new-env/bin/python",
+        ),
+    ):
+        _install_command(
+            project,
+            conda_executable="micromamba",
+            conda_env_name="new-env",
+            conda_env_prefix=None,
+            conda_lock_file=None,
+            dry_run=True,
+            editable=False,
+            skip_local=True,
+            no_uv=True,
+            verbose=True,
+        )
+
+    output = capsys.readouterr().out
+    assert "◆ Installing conda dependencies..." in output
+    assert re.search(
+        r"Installing conda dependencies with `.*install --yes --override-channels "
+        r"--channel conda-forge --name new-env pip`",
+        output,
+    )
+    assert re.search(
+        r"Installing pip dependencies with `.*run --name new-env "
+        r"/opt/micromamba/envs/new-env/bin/python -m pip install "
+        r"markdown-code-runner`",
+        output,
+    )
+
+
+def test_install_command_does_not_install_pip_without_pip_operations(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "requirements.yaml").write_text(
+        textwrap.dedent(
+            """\
+            channels:
+              - conda-forge
+            dependencies:
+              - conda: zlib
+            """,
+        ),
+    )
+
+    with (
+        patch("unidep._cli._get_conda_executable", return_value="micromamba"),
+        patch(
+            "unidep._cli._maybe_create_conda_env_args",
+            return_value=["--name", "new-env"],
+        ),
+        patch(
+            "unidep._cli._python_executable",
+            return_value="/opt/micromamba/envs/new-env/bin/python",
+        ),
+    ):
+        _install_command(
+            project,
+            conda_executable="micromamba",
+            conda_env_name="new-env",
+            conda_env_prefix=None,
+            conda_lock_file=None,
+            dry_run=True,
+            editable=False,
+            no_uv=True,
+            verbose=True,
+        )
+
+    output = capsys.readouterr().out
+    assert re.search(
+        r"Installing conda dependencies with `.*install --yes --override-channels "
+        r"--channel conda-forge --name new-env zlib`",
+        output,
+    )
+    assert "Installing pip dependencies" not in output
+    assert "Installing project with" not in output
+
+
+def test_install_command_installs_pip_when_local_project_needs_pip(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture,
+) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "setup.py").write_text("from setuptools import setup\nsetup()\n")
+    (project / "requirements.yaml").write_text(
+        textwrap.dedent(
+            """\
+            channels:
+              - conda-forge
+            dependencies:
+              - conda: zlib
+            """,
+        ),
+    )
+
+    with (
+        patch("unidep._cli._get_conda_executable", return_value="micromamba"),
+        patch(
+            "unidep._cli._maybe_create_conda_env_args",
+            return_value=["--name", "new-env"],
+        ),
+        patch(
+            "unidep._cli._python_executable",
+            return_value="/opt/micromamba/envs/new-env/bin/python",
+        ),
+    ):
+        _install_command(
+            project,
+            conda_executable="micromamba",
+            conda_env_name="new-env",
+            conda_env_prefix=None,
+            conda_lock_file=None,
+            dry_run=True,
+            editable=False,
+            no_uv=True,
+            verbose=False,
+        )
+
+    output = capsys.readouterr().out
+    assert re.search(
+        r"Installing conda dependencies with `.*install --yes --override-channels "
+        r"--channel conda-forge --name new-env zlib pip`",
+        output,
+    )
+    assert re.search(
+        r"Installing project with `.*run --name new-env "
+        r"/opt/micromamba/envs/new-env/bin/python -m pip install --no-deps "
+        rf"{re.escape(str(project))}`",
+        output,
+    )
+
+
+def test_conda_dependencies_with_required_pip_handles_selector_dependencies() -> None:
+    assert _conda_dependencies_with_required_pip(
+        [{"sel(linux)": "zlib"}, "pip >=25"],
+        has_pip_dependencies=True,
+        has_local_install_targets=False,
+        skip_conda=False,
+        conda_executable="micromamba",
+    ) == [{"sel(linux)": "zlib"}, "pip >=25"]
+
+
+def test_install_command_deduplicates_shared_local_dependencies(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture,
+) -> None:
+    fixture_root = REPO_ROOT / "tests" / "shared_local_install_monorepo"
+    monorepo = tmp_path / fixture_root.name
+    shutil.copytree(fixture_root, monorepo)
+    shared = monorepo / "shared"
+    project1 = monorepo / "project1"
+    project2 = monorepo / "project2"
+
+    _install_command(
+        project1,
+        project2,
+        conda_executable="",  # type: ignore[arg-type]
+        conda_env_name=None,
+        conda_env_prefix=None,
+        conda_lock_file=None,
+        dry_run=True,
+        editable=True,
+        no_dependencies=True,
+        no_uv=True,
+        verbose=False,
+    )
+
+    captured = capsys.readouterr()
+    pkgs = " ".join([f"-e {p}" for p in sorted((project1, project2, shared))])
+    assert f"pip install --no-deps {pkgs}`" in captured.out
+    assert captured.out.count(f"-e {shared}") == 1
+
+
+def test_pip_install_local_arguments_formats_paths() -> None:
+    prefix = ".\\" if os.name == "nt" else "./"
+
+    assert _pip_install_local_arguments(
+        [Path("local_project")],
+        editable=True,
+    ) == ["-e", f"{prefix}local_project"]
+    assert _pip_install_local_arguments(
+        [Path("local_project")],
+        editable=False,
+    ) == [f"{prefix}local_project"]
+    assert _pip_install_local_arguments(
+        [Path("package.whl")],
+        editable=True,
+    ) == [f"{prefix}package.whl"]
+
+
+def _write_editable_install_order_pyproject(
+    project: Path,
+    *,
+    name: str,
+    unidep_config: str = "",
+) -> None:
+    project.mkdir()
+    package_dir = project / name.replace("-", "_")
+    package_dir.mkdir()
+    (package_dir / "__init__.py").write_text("")
+    if not unidep_config:
+        unidep_config = """
+            [tool.unidep]
+            dependencies = []
+        """
+    (project / "pyproject.toml").write_text(
+        textwrap.dedent(
+            f"""\
+            [build-system]
+            requires = ["setuptools"]
+            build-backend = "setuptools.build_meta"
+
+            [project]
+            name = "{name}"
+            version = "0.1.0"
+            {unidep_config}
+            """,
+        ),
+    )
+
+
+@patch("unidep._cli._maybe_conda_executable")
+@patch("unidep._cli._use_uv")
+def test_uv_editable_install_passes_local_deps_as_direct_requirements(
+    mock_use_uv: Any,
+    mock_conda: Any,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mock_use_uv.return_value = True
+    mock_conda.return_value = None
+    monkeypatch.setenv("PRIVATE_INDEX_TOKEN", "secret-token")
+    app = tmp_path / "app"
+    lib = tmp_path / "lib"
+    _write_editable_install_order_pyproject(lib, name="example-lib")
+    _write_editable_install_order_pyproject(
+        app,
+        name="example-app",
+        unidep_config="""
+            [tool.unidep]
+            dependencies = [
+                { pip = "private-package" },
+            ]
+            pip_indices = [
+                "https://pypi.org/simple/",
+                "https://${PRIVATE_INDEX_TOKEN}@private.example/simple/",
+            ]
+            local_dependencies = [
+                { local = "../lib", pypi = "example-lib" },
+            ]
+        """,
+    )
+
+    _install_command(
+        app,
+        conda_executable=None,
+        conda_env_name=None,
+        conda_env_prefix=None,
+        conda_lock_file=None,
+        dry_run=True,
+        editable=True,
+        skip_conda=True,
+        no_uv=False,
+        verbose=False,
+    )
+
+    output = capsys.readouterr().out
+    commands = re.findall(r"with `([^`]+)`", output)
+    # Regression: uv can only resolve against requirements in this command.
+    # The local package must be present here, not only in the final no-deps phase.
+    pip_dependency_commands = [
+        cmd for cmd in commands if "uv pip install" in cmd and "private-package" in cmd
+    ]
+    assert len(pip_dependency_commands) == 1
+    pip_dependency_command = pip_dependency_commands[0]
+    assert f"-e {lib}" in pip_dependency_command
+    assert "example-lib" not in pip_dependency_command
+    assert "secret-token" not in output
+
+    final_local_install_commands = [
+        cmd for cmd in commands if "uv pip install" in cmd and f"-e {app}" in cmd
+    ]
+    assert len(final_local_install_commands) == 1
+    final_local_install_command = final_local_install_commands[0]
+    assert "--no-deps" in final_local_install_command
+    assert f"-e {lib}" in final_local_install_command
+
+
+@patch("unidep._cli._maybe_conda_executable")
+@patch("unidep._cli._use_uv")
+def test_uv_editable_install_all_passes_local_deps_as_direct_requirements(
+    mock_use_uv: Any,
+    mock_conda: Any,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture,
+) -> None:
+    mock_use_uv.return_value = True
+    mock_conda.return_value = None
+    app = tmp_path / "app"
+    lib = tmp_path / "lib"
+    _write_editable_install_order_pyproject(lib, name="example-lib")
+    _write_editable_install_order_pyproject(
+        app,
+        name="example-app",
+        unidep_config="""
+            [tool.unidep]
+            dependencies = [
+                { pip = "private-package" },
+            ]
+            local_dependencies = [
+                { local = "../lib", pypi = "example-lib" },
+            ]
+        """,
+    )
+
+    _install_command(
+        app,
+        lib,
+        conda_executable=None,
+        conda_env_name=None,
+        conda_env_prefix=None,
+        conda_lock_file=None,
+        dry_run=True,
+        editable=True,
+        skip_conda=True,
+        no_uv=False,
+        verbose=False,
+    )
+
+    output = capsys.readouterr().out
+    commands = re.findall(r"with `([^`]+)`", output)
+    pip_dependency_commands = [
+        cmd for cmd in commands if "uv pip install" in cmd and "private-package" in cmd
+    ]
+    assert len(pip_dependency_commands) == 1
+    assert f"-e {lib}" in pip_dependency_commands[0]
+    assert "example-lib" not in pip_dependency_commands[0]
+
+
+def test_skip_local_deps_env_uses_pypi_fallback_for_metadata(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = tmp_path / "app"
+    lib = tmp_path / "lib"
+    _write_editable_install_order_pyproject(lib, name="example-lib")
+    _write_editable_install_order_pyproject(
+        app,
+        name="example-app",
+        unidep_config="""
+            [tool.unidep]
+            local_dependencies = [
+                { local = "../lib", pypi = "example-lib" },
+            ]
+        """,
+    )
+
+    monkeypatch.setenv("UNIDEP_SKIP_LOCAL_DEPS", "1")
+
+    deps = _deps(app / "pyproject.toml")
+
+    assert "example-lib" in deps.dependencies
+    assert not any("file://" in dependency for dependency in deps.dependencies)
 
 
 def mock_uv_env(tmp_path: Path) -> dict[str, str]:
@@ -387,6 +842,8 @@ def test_merge_uses_selector_platforms_when_no_platforms_declared(
             stdout=False,
             selector="comment",
             platforms=[],
+            optional_dependencies=[],
+            all_optional_dependencies=False,
             ignore_pins=[],
             skip_dependencies=[],
             overwrite_pins=[],
@@ -397,6 +854,409 @@ def test_merge_uses_selector_platforms_when_no_platforms_declared(
     assert "platforms:" in content
     assert "  - linux-64" in content
     assert "  - osx-arm64" not in content
+
+
+@pytest.mark.parametrize(
+    (
+        "content",
+        "current_platform",
+        "expected_dependency",
+        "expected_platforms",
+        "excluded_platform",
+    ),
+    [
+        (
+            """\
+            dependencies:
+              - conda: click >=8
+              - pip: click  # [osx]
+            """,
+            "linux-64",
+            "  - click >=8",
+            ["  - osx-64", "  - osx-arm64"],
+            "  - linux-64",
+        ),
+        (
+            """\
+            dependencies:
+              - pip: click ==0.1
+              - conda: click  # [linux64]
+            """,
+            "osx-arm64",
+            "    - click ==0.1",
+            ["  - linux-64"],
+            "  - osx-arm64",
+        ),
+    ],
+)
+def test_merge_uses_selector_platforms_even_for_losing_alternatives(
+    tmp_path: Path,
+    content: str,
+    current_platform: str,
+    expected_dependency: str,
+    expected_platforms: list[str],
+    excluded_platform: str,
+) -> None:
+    req_file = tmp_path / "requirements.yaml"
+    req_file.write_text(textwrap.dedent(content))
+    output_file = tmp_path / "environment.yaml"
+
+    with patch("unidep.utils.identify_current_platform", return_value=current_platform):
+        _merge_command(
+            depth=1,
+            directory=tmp_path,
+            files=[req_file],
+            name="myenv",
+            output=output_file,
+            stdout=False,
+            selector="comment",
+            platforms=[],
+            optional_dependencies=[],
+            all_optional_dependencies=False,
+            ignore_pins=[],
+            skip_dependencies=[],
+            overwrite_pins=[],
+            verbose=False,
+        )
+
+    merged = output_file.read_text()
+    assert expected_dependency in merged
+    assert "platforms:" in merged
+    for expected_platform in expected_platforms:
+        assert expected_platform in merged
+    assert excluded_platform not in merged
+
+
+def test_merge_command_includes_selected_optional_dependencies(
+    tmp_path: Path,
+) -> None:
+    req_file = tmp_path / "requirements.yaml"
+    req_file.write_text(
+        textwrap.dedent(
+            """\
+            dependencies:
+              - numpy
+            optional_dependencies:
+              docs:
+                - sphinx
+              test:
+                - pytest
+            """,
+        ),
+    )
+    output_file = tmp_path / "environment.yaml"
+
+    _merge_command(
+        depth=1,
+        directory=tmp_path,
+        files=[req_file],
+        name="myenv",
+        output=output_file,
+        stdout=False,
+        selector="comment",
+        platforms=[],
+        optional_dependencies=["docs", "test"],
+        all_optional_dependencies=False,
+        ignore_pins=[],
+        skip_dependencies=[],
+        overwrite_pins=[],
+        verbose=False,
+    )
+
+    merged = output_file.read_text()
+    assert "  - numpy" in merged
+    assert "  - sphinx" in merged
+    assert "  - pytest" in merged
+
+
+def test_merge_command_includes_all_optional_dependencies(
+    tmp_path: Path,
+) -> None:
+    req_file = tmp_path / "requirements.yaml"
+    req_file.write_text(
+        textwrap.dedent(
+            """\
+            dependencies:
+              - numpy
+            optional_dependencies:
+              docs:
+                - sphinx
+              test:
+                - pytest
+            """,
+        ),
+    )
+    output_file = tmp_path / "environment.yaml"
+
+    _merge_command(
+        depth=1,
+        directory=tmp_path,
+        files=[req_file],
+        name="myenv",
+        output=output_file,
+        stdout=False,
+        selector="comment",
+        platforms=[],
+        optional_dependencies=[],
+        all_optional_dependencies=True,
+        ignore_pins=[],
+        skip_dependencies=[],
+        overwrite_pins=[],
+        verbose=False,
+    )
+
+    merged = output_file.read_text()
+    assert "  - numpy" in merged
+    assert "  - sphinx" in merged
+    assert "  - pytest" in merged
+
+
+def test_merge_command_includes_local_only_optional_dependencies(
+    tmp_path: Path,
+) -> None:
+    local_project = tmp_path / "local-project"
+    local_project.mkdir()
+    (local_project / "requirements.yaml").write_text(
+        textwrap.dedent(
+            """\
+            dependencies:
+              - adaptive
+            optional_dependencies:
+              test:
+                - pytest
+            """,
+        ),
+    )
+    req_file = tmp_path / "requirements.yaml"
+    req_file.write_text(
+        textwrap.dedent(
+            """\
+            dependencies:
+              - numpy
+            optional_dependencies:
+              local:
+                - ./local-project[test]
+            """,
+        ),
+    )
+    output_file = tmp_path / "environment.yaml"
+
+    _merge_command(
+        depth=1,
+        directory=tmp_path,
+        files=[req_file],
+        name="myenv",
+        output=output_file,
+        stdout=False,
+        selector="comment",
+        platforms=[],
+        optional_dependencies=["local"],
+        all_optional_dependencies=False,
+        ignore_pins=[],
+        skip_dependencies=[],
+        overwrite_pins=[],
+        verbose=False,
+    )
+
+    merged = output_file.read_text()
+    assert "  - numpy" in merged
+    assert "  - adaptive" in merged
+    assert "  - pytest" in merged
+
+
+def test_merge_optional_dependency_extras_rejects_unknown_group(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    req_file = tmp_path / "requirements.yaml"
+    req_file.write_text(
+        textwrap.dedent(
+            """\
+            optional_dependencies:
+              docs:
+                - sphinx
+              test:
+                - pytest
+            """,
+        ),
+    )
+
+    with pytest.raises(SystemExit, match="1"):
+        _merge_optional_dependency_extras(
+            found_files=[req_file],
+            optional_dependencies=["dev"],
+            all_optional_dependencies=False,
+        )
+
+    captured = capsys.readouterr()
+    assert "Unknown optional dependency group(s): `dev`" in captured.out
+    assert "Valid groups: `docs`, `test`." in captured.out
+
+
+def test_merge_optional_dependency_extras_validates_across_all_files(
+    tmp_path: Path,
+) -> None:
+    project1 = tmp_path / "project1"
+    project1.mkdir()
+    req1 = project1 / "pyproject.toml"
+    req1.write_text(
+        textwrap.dedent(
+            """\
+            [tool.unidep]
+            [tool.unidep.optional_dependencies]
+            docs = ["sphinx"]
+            """,
+        ),
+    )
+    project2 = tmp_path / "project2"
+    project2.mkdir()
+    req2 = project2 / "requirements.yaml"
+    req2.write_text(
+        textwrap.dedent(
+            """\
+            optional_dependencies:
+              test:
+                - pytest
+            """,
+        ),
+    )
+
+    extras = _merge_optional_dependency_extras(
+        found_files=[req1, req2],
+        optional_dependencies=["test"],
+        all_optional_dependencies=False,
+    )
+
+    assert extras == [["test"], ["test"]]
+
+
+def test_collect_available_optional_dependency_groups_preserves_local_only_groups(
+    tmp_path: Path,
+) -> None:
+    req_file = tmp_path / "requirements.yaml"
+    req_file.write_text(
+        textwrap.dedent(
+            """\
+            optional_dependencies:
+              docs:
+                - sphinx
+              local:
+                - ../missing-project[test]
+            """,
+        ),
+    )
+
+    groups = _collect_available_optional_dependency_groups([req_file])
+
+    assert groups == ["docs", "local"]
+
+
+def test_merge_optional_dependency_extras_reports_when_no_groups_exist(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    req_file = tmp_path / "requirements.yaml"
+    req_file.write_text("dependencies:\n  - numpy\n")
+
+    with pytest.raises(SystemExit, match="1"):
+        _merge_optional_dependency_extras(
+            found_files=[req_file],
+            optional_dependencies=["dev"],
+            all_optional_dependencies=False,
+        )
+
+    captured = capsys.readouterr()
+    assert "Unknown optional dependency group(s): `dev`" in captured.out
+    assert "No optional dependency groups were found." in captured.out
+
+
+def test_flatten_selected_dependency_entries_includes_optional_groups(
+    tmp_path: Path,
+) -> None:
+    req_file = tmp_path / "requirements.yaml"
+    req_file.write_text(
+        textwrap.dedent(
+            """\
+            dependencies:
+              - numpy
+            optional_dependencies:
+              dev:
+                - pytest
+            """,
+        ),
+    )
+
+    requirements = parse_requirements(req_file, extras=[["*"]])
+    entries = _flatten_selected_dependency_entries(
+        requirements.dependency_entries,
+        requirements.optional_dependency_entries,
+    )
+
+    def entry_name(entry: Any) -> str:
+        conda = entry.conda
+        pip = entry.pip
+        if conda is not None:
+            return conda.name
+        assert pip is not None
+        return pip.name
+
+    assert [entry_name(entry) for entry in entries] == [
+        "numpy",
+        "pytest",
+    ]
+
+
+def test_collect_selected_conda_like_platforms_uses_both_source_selectors(
+    tmp_path: Path,
+) -> None:
+    req_file = tmp_path / "requirements.yaml"
+    req_file.write_text(
+        textwrap.dedent(
+            """\
+            dependencies:
+              - conda: click  # [linux64]
+                pip: click  # [osx]
+            """,
+        ),
+    )
+
+    requirements = parse_requirements(req_file)
+    entries = _flatten_selected_dependency_entries(
+        requirements.dependency_entries,
+        requirements.optional_dependency_entries,
+    )
+
+    assert _collect_selected_conda_like_platforms(entries) == [
+        "linux-64",
+        "osx-64",
+        "osx-arm64",
+    ]
+
+
+def test_collect_selected_conda_like_platforms_preserves_selector_platforms(
+    tmp_path: Path,
+) -> None:
+    req_file = tmp_path / "requirements.yaml"
+    req_file.write_text(
+        textwrap.dedent(
+            """\
+            dependencies:
+              - conda: click >=8
+              - pip: click  # [osx]
+            """,
+        ),
+    )
+
+    requirements = parse_requirements(req_file)
+    entries = _flatten_selected_dependency_entries(
+        requirements.dependency_entries,
+        requirements.optional_dependency_entries,
+    )
+
+    assert _collect_selected_conda_like_platforms(entries) == [
+        "osx-64",
+        "osx-arm64",
+    ]
 
 
 def test_unidep_pixi_cli_optional_monorepo_env_includes_base(
@@ -593,9 +1453,12 @@ def test_doubly_nested_project_folder_installable(
 def test_pip_compile_command(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
     folder = tmp_path / "example"
     shutil.copytree(REPO_ROOT / "example", folder)
-    with patch("subprocess.run", return_value=None), patch(
-        "importlib.util.find_spec",
-        return_value=True,
+    with (
+        patch("subprocess.run", return_value=None),
+        patch(
+            "importlib.util.find_spec",
+            return_value=True,
+        ),
     ):
         _pip_compile_command(
             depth=2,
@@ -620,7 +1483,7 @@ def test_pip_compile_command(tmp_path: Path, capsys: pytest.CaptureFixture) -> N
 
 
 def test_install_non_existing_file() -> None:
-    with pytest.raises(FileNotFoundError, match="File `does_not_exist` not found."):
+    with pytest.raises(FileNotFoundError, match=r"File `does_not_exist` not found\."):
         _install_command(
             Path("does_not_exist"),
             conda_executable="",  # type: ignore[arg-type]
@@ -661,9 +1524,275 @@ def test_version(capsys: pytest.CaptureFixture) -> None:
     assert "packaging" in captured.out
 
 
+def test_docs_cli_prints_readme(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture,
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["unidep", "docs"])
+
+    main()
+
+    captured = capsys.readouterr()
+    assert captured.out == (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+
+
+def test_read_docs_uses_packaged_readme(monkeypatch: pytest.MonkeyPatch) -> None:
+    class PackagedReadme:
+        def read_text(self, *, encoding: str) -> str:
+            assert encoding == "utf-8"
+            return "packaged README"
+
+    class PackageFiles:
+        def __truediv__(self, resource: str) -> PackagedReadme:
+            assert resource == "README.md"
+            return PackagedReadme()
+
+    def package_files(package: str) -> PackageFiles:
+        assert package == "unidep"
+        return PackageFiles()
+
+    monkeypatch.setattr(cli.importlib_resources, "files", package_files)
+
+    assert cli._read_docs() == "packaged README"
+
+
+def test_read_docs_uses_legacy_importlib_resources_api(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def read_text(package: str, resource: str, *, encoding: str) -> str:
+        assert package == "unidep"
+        assert resource == "README.md"
+        assert encoding == "utf-8"
+        return "legacy README"
+
+    monkeypatch.setattr(cli.importlib_resources, "files", None)
+    monkeypatch.setattr(cli.importlib_resources, "read_text", read_text)
+
+    assert cli._read_docs() == "legacy README"
+
+
+def test_read_docs_reports_missing_readme(monkeypatch: pytest.MonkeyPatch) -> None:
+    def missing_package_files(_package: str) -> None:
+        raise FileNotFoundError
+
+    monkeypatch.setattr(cli.importlib_resources, "files", missing_package_files)
+    monkeypatch.setattr(cli.Path, "is_file", lambda _self: False)
+
+    with pytest.raises(FileNotFoundError, match="Could not find README.md"):
+        cli._read_docs()
+
+
+def test_readme_is_configured_as_wheel_package_data() -> None:
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
+
+    assert "README.md" in pyproject["tool"]["setuptools"]["package-data"]["unidep"]
+    assert (
+        pyproject["tool"]["setuptools"]["cmdclass"]["build_py"]
+        == "build_readme.build_py"
+    )
+
+
+def test_build_readme_hook_is_included_in_sdist_manifest() -> None:
+    manifest = (REPO_ROOT / "MANIFEST.in").read_text(encoding="utf-8").splitlines()
+
+    assert "include build_readme.py" in manifest
+
+
+def test_doctor_cli_dispatches(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["unidep", "doctor"])
+    with patch("unidep._cli.run_doctor_command", return_value=0) as doctor:
+        main()
+
+    doctor.assert_called_once_with(output_format="text", strict=False)
+
+
+def test_doctor_cli_dispatches_options_and_exit_code(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["unidep", "doctor", "--json", "--strict"])
+    with (
+        patch(
+            "unidep._cli.run_doctor_command",
+            return_value=5,
+        ) as doctor,
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        main()
+
+    assert excinfo.value.code == 5
+    doctor.assert_called_once_with(output_format="json", strict=True)
+
+
 def test_conda_env_list() -> None:
     conda_executable = _identify_conda_executable()
     _conda_env_list(conda_executable)
+
+
+def test_conda_root_prefix_uses_conda_info_when_env_vars_are_unset(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _conda_info.cache_clear()
+    monkeypatch.delenv("MAMBA_ROOT_PREFIX", raising=False)
+    monkeypatch.delenv("CONDA_ROOT", raising=False)
+    try:
+        with patch(
+            "unidep._cli._conda_cli_command_json",
+            return_value={"root_prefix": "/opt/conda", "conda_prefix": "/fallback"},
+        ) as conda_cli_command_json:
+            assert _conda_root_prefix("conda") == Path("/opt/conda")
+
+        conda_cli_command_json.assert_called_once_with("conda", "info")
+    finally:
+        _conda_info.cache_clear()
+
+
+def test_check_conda_prefix_allows_missing_conda_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("CONDA_PREFIX", raising=False)
+    monkeypatch.setattr(sys, "executable", "/opt/python/bin/python")
+
+    _check_conda_prefix()
+
+
+def test_check_conda_prefix_allows_python_inside_conda_prefix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prefix = tmp_path / "env"
+    python = prefix / "bin" / "python"
+    monkeypatch.setenv("CONDA_PREFIX", str(prefix))
+    monkeypatch.setattr(sys, "executable", str(python))
+
+    _check_conda_prefix()
+
+
+def test_check_conda_prefix_rejects_sibling_prefix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prefix = tmp_path / "env"
+    python = tmp_path / "env-old" / "bin" / "python"
+    monkeypatch.setenv("CONDA_PREFIX", str(prefix))
+    monkeypatch.setattr(sys, "executable", str(python))
+
+    with (
+        pytest.warns(
+            UserWarning,
+            match="not in the active Conda environment",
+        ),
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        _check_conda_prefix()
+
+    assert excinfo.value.code == 1
+
+
+def test_check_conda_prefix_rejects_uncomparable_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    prefix = tmp_path / "env"
+    python = tmp_path / "outside" / "bin" / "python"
+    monkeypatch.setenv("CONDA_PREFIX", str(prefix))
+    monkeypatch.setattr(sys, "executable", str(python))
+
+    def commonpath(_paths: list[str]) -> str:
+        msg = "paths are on different drives"
+        raise ValueError(msg)
+
+    monkeypatch.setattr("unidep._cli.os.path.commonpath", commonpath)
+
+    with (
+        pytest.warns(
+            UserWarning,
+            match="not in the active Conda environment",
+        ),
+        pytest.raises(SystemExit) as excinfo,
+    ):
+        _check_conda_prefix()
+
+    assert excinfo.value.code == 1
+
+
+@pytest.mark.parametrize(
+    ("which", "env_var"),
+    [("conda", "CONDA_EXE"), ("micromamba", "MAMBA_EXE")],
+)
+def test_get_conda_executable_uses_env_var_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    which: CondaExecutable,
+    env_var: str,
+) -> None:
+    exe = str(tmp_path / which)
+    monkeypatch.setenv(env_var, exe)
+    with patch("shutil.which", return_value=None):
+        assert _get_conda_executable(which) == exe
+
+
+def test_unidep_version_uses_rich_when_available(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture,
+) -> None:
+    rich_dir = tmp_path / "rich"
+    rich_dir.mkdir()
+    (rich_dir / "__init__.py").write_text("")
+    (rich_dir / "console.py").write_text(
+        textwrap.dedent(
+            """\
+            class Console:
+                def print(self, table):
+                    print(f"RICH:{table.columns}|{table.rows}")
+            """,
+        ),
+    )
+    (rich_dir / "table.py").write_text(
+        textwrap.dedent(
+            """\
+            class Table:
+                def __init__(self, *, show_header):
+                    self.show_header = show_header
+                    self.columns = []
+                    self.rows = []
+
+                def add_column(self, name, *, style):
+                    self.columns.append((name, style))
+
+                def add_row(self, prop, value):
+                    self.rows.append((prop, value))
+            """,
+        ),
+    )
+
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "rich", raising=False)
+    monkeypatch.delitem(sys.modules, "rich.console", raising=False)
+    monkeypatch.delitem(sys.modules, "rich.table", raising=False)
+
+    try:
+        _print_versions()
+    finally:
+        sys.modules.pop("rich", None)
+        sys.modules.pop("rich.console", None)
+        sys.modules.pop("rich.table", None)
+
+    output = capsys.readouterr().out
+    assert "RICH:[('Property', 'cyan'), ('Value', 'magenta')]" in output
+    assert "('unidep version'," in output
+    assert "('packaging version'," in output
+
+
+def test_print_with_rich_falls_back_when_rich_components_are_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture,
+) -> None:
+    monkeypatch.setattr("unidep._cli.rich_class", lambda *_args: None)
+
+    _print_with_rich(["unidep version: 1.2.3", "Python version: 3.11"])
+
+    assert capsys.readouterr().out == "unidep version: 1.2.3\nPython version: 3.11\n"
 
 
 def test_pip_optional(tmp_path: Path) -> None:
@@ -717,7 +1846,7 @@ def test_find_conda_windows() -> None:
     """Tests whether the function searches the expected paths."""
     with pytest.raises(
         FileNotFoundError,
-        match="Could not find conda.",
+        match=r"Could not find conda\.",
     ) as excinfo:
         _find_windows_path("conda")
     # This Windows hell... 🤦‍♂️
@@ -835,6 +1964,28 @@ def test_find_conda_windows() -> None:
         assert path in excinfo.value.args[0]
 
 
+def test_find_windows_path_returns_existing_mamba_location(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "os.path.exists",
+        lambda path: "mambaforge" in path and str(path).endswith("mamba.exe"),
+    )
+    found = _find_windows_path("mamba")
+    assert found.endswith(r"mambaforge\condabin\mamba.exe")
+
+
+def test_find_windows_path_returns_existing_micromamba_location(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        "os.path.exists",
+        lambda path: "micromamba" in path and str(path).endswith("micromamba.exe"),
+    )
+    found = _find_windows_path("micromamba")
+    assert found.endswith(r"Micromamba\condabin\micromamba.exe")
+
+
 @contextmanager
 def set_env_var(key: str, value: str) -> Generator[None, None, None]:
     original_value = os.environ.get(key)
@@ -867,74 +2018,603 @@ def test_maybe_conda_run() -> None:
         assert result == ["mamba", "run", "--name", "my_env"]
 
 
-def test_maybe_create_conda_env_args_creates_env(
+def test_maybe_conda_run_without_executable_returns_empty() -> None:
+    assert _maybe_conda_run(None, "my_env", None) == []
+
+
+def test_maybe_conda_run_without_active_environment_returns_empty(
     monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture,
 ) -> None:
-    """Test that _maybe_create_conda_env_args creates the environment if it doesn't exist.
+    monkeypatch.delenv("CONDA_PREFIX", raising=False)
+    monkeypatch.delenv("MAMBA_ROOT_PREFIX", raising=False)
+    assert _maybe_conda_run("conda", None, None) == []
 
-    This simulates running:
-      unidep install --conda-env-name non-existing-env .
-    and checks that the function to create a conda environment is called.
-    """
-    # Create a flag to record if _create_conda_environment is called
-    created = []
 
-    # Define a fake _create_conda_environment that records its call
-    def fake_create(
-        conda_executable: CondaExecutable,  # noqa: ARG001
-        *args: str,
-    ) -> None:
-        created.append(args)
-        print("Fake create called with", args)
+def test_maybe_conda_run_uses_python_prefix_for_active_environment(
+    conda_cli: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    exe = Path(sys.executable)
+    prefix = exe.parent if os.name == "nt" else exe.parent.parent
+    monkeypatch.setenv("CONDA_PREFIX", str(prefix))
+    assert _maybe_conda_run("conda", None, None) == [
+        conda_cli,
+        "run",
+        "--prefix",
+        str(prefix),
+    ]
 
-    # Patch the _create_conda_environment function
+
+@pytest.mark.parametrize("prefix_kind", ["root", "managed", "foreign"])
+def test_maybe_conda_run_with_mamba_root_only(
+    prefix_kind: str,
+    conda_cli: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "mamba-root"
+    prefix = root if prefix_kind == "root" else tmp_path / "other-prefix"
+    if prefix_kind == "managed":
+        (prefix / "conda-meta").mkdir(parents=True)
+    exe = prefix / ("python.exe" if os.name == "nt" else "bin/python")
+    monkeypatch.setattr(sys, "executable", str(exe))
+    monkeypatch.delenv("CONDA_PREFIX", raising=False)
+    monkeypatch.setenv("MAMBA_ROOT_PREFIX", str(root))
+
+    expected = (
+        [] if prefix_kind == "foreign" else [conda_cli, "run", "--prefix", str(prefix)]
+    )
+    assert _maybe_conda_run("conda", None, None) == expected
+
+
+@pytest.fixture
+def conda_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> str:
+    """Make executable discovery deterministic without running Conda."""
+    executable = str(tmp_path / "conda")
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setenv("CONDA_EXE", executable)
+    monkeypatch.delenv("MAMBA_EXE", raising=False)
+    monkeypatch.delenv("CONDA_ROOT", raising=False)
+    monkeypatch.delenv("MAMBA_ROOT_PREFIX", raising=False)
     monkeypatch.setattr(
-        "unidep._cli._create_conda_environment",
-        fake_create,
+        cli,
+        "_conda_info",
+        lambda _: {"root_prefix": str(tmp_path), "envs_dirs": [str(tmp_path / "envs")]},
     )
+    return executable
 
-    # Patch _conda_env_name_to_prefix to simulate that the environment is missing.
-    def fake_env_name_to_prefix(
-        conda_executable: CondaExecutable,  # noqa: ARG001
-        env_name: str,  # noqa: ARG001
-        *,
-        raise_if_not_found: bool = True,  # noqa: ARG001
-    ) -> Path | None:
-        # Simulate that for "non-existing-env" no environment exists.
-        return None
 
+@pytest.mark.parametrize("target", ["name", "prefix"])
+def test_maybe_create_conda_env_args_creates_env(
+    target: str,
+    tmp_path: Path,
+    conda_cli: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    name = "brand-new" if target == "name" else None
+    prefix = tmp_path / "brand-new" if target == "prefix" else None
+    with patch("subprocess.run") as run:
+        args = _maybe_create_conda_env_args("conda", name, prefix)
+
+    assert args == [f"--{target}", name or str(prefix)]
+    run.assert_called_once_with([conda_cli, "create", "--yes", *args], check=True)
+    assert "Creating empty conda environment" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("target", ["name", "prefix", "lock-local", "lock-only"])
+def test_install_dry_run_new_conda_environment(
+    target: str,
+    conda_cli: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    req = tmp_path / "requirements.yaml"
+    req.write_text("dependencies:\n  - conda: zlib\n  - pip: example-pip\n")
+    prefix = tmp_path / "brand-new"
+    lock_file = tmp_path / "conda-lock.yml"
+    lock_file.touch()
+    args = ["-p", str(prefix)] if target == "prefix" else ["-n", "brand-new"]
+    if target.startswith("lock-"):
+        args += ["--conda-lock-file", str(lock_file)]
+    if target == "lock-local":
+        (tmp_path / "setup.py").write_text("from setuptools import setup\nsetup()\n")
     monkeypatch.setattr(
-        "unidep._cli._conda_env_name_to_prefix",
-        fake_env_name_to_prefix,
+        sys,
+        "argv",
+        ["unidep", "install", str(req), "--dry-run", "--no-uv", "--verbose", *args],
+    )
+    with patch("subprocess.run") as run:
+        main()
+
+    run.assert_not_called()
+    out = capsys.readouterr().out
+    if target.startswith("lock-"):
+        assert "conda-lock install --name brand-new --conda conda" in out
+        assert "No environment was created" in out
+        assert "Installing conda dependencies" not in out
+        assert "Installing pip dependencies" not in out
+    else:
+        assert "Creating empty conda environment" in out
+        option = "name" if target == "name" else "prefix"
+        assert f"{conda_cli} create --yes --{option} " in out
+        assert "Installing pip dependencies" in out
+    if target == "lock-only":
+        assert "Installing project" not in out
+    else:
+        display_prefix = prefix if target == "prefix" else Path("<conda-env:brand-new>")
+        python = display_prefix / ("python.exe" if os.name == "nt" else "bin/python")
+        assert f"{python} -m pip install" in out
+
+
+def test_install_uses_python_from_existing_prefix(
+    conda_cli: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    req = tmp_path / "requirements.yaml"
+    req.write_text("dependencies:\n  - pip: example-pip\n")
+    prefix = tmp_path / "existing-env"
+    python = prefix / ("python.exe" if os.name == "nt" else "bin/python")
+    python.parent.mkdir(parents=True)
+    python.touch()
+    with patch("subprocess.run") as run:
+        _install_command(
+            req,
+            conda_executable="conda",
+            conda_env_name=None,
+            conda_env_prefix=prefix,
+            conda_lock_file=None,
+            dry_run=False,
+            editable=False,
+            skip_conda=True,
+        )
+
+    run.assert_called_once_with(
+        [
+            conda_cli,
+            "run",
+            "--prefix",
+            str(prefix),
+            str(python),
+            "-m",
+            "pip",
+            "install",
+            "example-pip",
+        ],
+        check=True,
+    )
+    assert "All dependencies installed successfully" in capsys.readouterr().out
+
+
+def test_install_without_pip_work_does_not_resolve_python(tmp_path: Path) -> None:
+    req = tmp_path / "requirements.yaml"
+    req.write_text("dependencies:\n  - pip: example-pip\n")
+    # The prefix has no interpreter. A real install must not inspect it
+    # when there are no pip or local targets to install.
+    with patch("subprocess.run") as run:
+        _install_command(
+            req,
+            conda_executable=None,
+            conda_env_name=None,
+            conda_env_prefix=tmp_path / "new-prefix",
+            conda_lock_file=None,
+            dry_run=False,
+            editable=False,
+            skip_conda=True,
+            skip_pip=True,
+        )
+
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "dependencies",
+        "lock",
+        "named-pip",
+        pytest.param(
+            "explicit",
+            marks=pytest.mark.skipif(os.name == "nt", reason="Unix executable lookup"),
+        ),
+    ],
+)
+def test_install_reports_required_conda_executable(
+    operation: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.delenv("CONDA_EXE", raising=False)
+    monkeypatch.delenv("MAMBA_EXE", raising=False)
+    req = tmp_path / "requirements.yaml"
+    req.write_text("dependencies:\n  - conda: zlib\n  - pip: example-pip\n")
+    args = ["unidep", "install", str(req), "-n", "brand-new"]
+    if operation == "lock":
+        args += ["--conda-lock-file", str(tmp_path / "conda-lock.yml")]
+    elif operation == "named-pip":
+        args += ["--skip-conda"]
+    elif operation == "explicit":
+        args += ["--conda-executable", "conda"]
+    monkeypatch.setattr(sys, "argv", args)
+
+    with pytest.raises(SystemExit) as exc:
+        main()
+
+    assert exc.value.code == 1
+    assert "conda executable" in capsys.readouterr().err.lower()
+
+
+def test_install_reports_missing_target_python(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    req = tmp_path / "requirements.yaml"
+    req.write_text("dependencies:\n  - pip: example-pip\n")
+    prefix = tmp_path / "missing-env"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["unidep", "install", str(req), "--skip-conda", "-p", str(prefix)],
+    )
+    with pytest.raises(SystemExit) as exc:
+        main()
+
+    assert exc.value.code == 1
+    error = capsys.readouterr().err
+    assert "Python executable" in error
+    assert str(prefix) in error
+
+
+@pytest.mark.parametrize("command", ["install", "install-all"])
+@pytest.mark.parametrize("flag", ["--skip-conda", "--dry-run", None])
+def test_cli_checks_conda_prefix_only_for_real_conda_installs(
+    command: str,
+    flag: str | None,
+    conda_cli: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    req = tmp_path / "requirements.yaml"
+    req.write_text("dependencies:\n  - pip: example-pip\n")
+    monkeypatch.setenv("CONDA_PREFIX", str(tmp_path / "other-conda-prefix"))
+    project_arg = [str(req)] if command == "install" else ["--directory", str(tmp_path)]
+    flags = [flag] if flag else []
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["unidep", command, "--skip-local", "--no-uv", *flags, *project_arg],
+    )
+    if flag:
+        with patch("subprocess.run") as run:
+            main()
+        if flag == "--skip-conda":
+            run.assert_called_once_with(
+                [sys.executable, "-m", "pip", "install", "example-pip"],
+                check=True,
+            )
+        else:
+            run.assert_not_called()
+        captured = capsys.readouterr()
+        assert "Installing pip dependencies" in captured.out
+        assert conda_cli not in captured.out.split("Installing pip dependencies", 1)[1]
+        assert not captured.err
+    else:
+        with (
+            pytest.warns(UserWarning, match="not in the active Conda environment"),
+            pytest.raises(SystemExit) as exc,
+        ):
+            main()
+        assert exc.value.code == 1
+
+
+def test_pip_rejects_multiple_files(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["unidep", "pip", "-f", "a", "-f", "b"])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 1
+    assert "accepts at most one `--file`" in capsys.readouterr().err
+
+
+def test_conda_formats_multiplatform_selectors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    req = tmp_path / "requirements.yaml"
+    req.write_text(
+        "pip_indices:\n  - https://${UNIDEP_TEST_TOKEN}@example/simple/\n"
+        "dependencies:\n  - conda: shared\n  - conda: linux-dep  # [linux]\n  - conda: osx-dep  # [osx]\n",
+    )
+    monkeypatch.delenv("UNIDEP_TEST_TOKEN", raising=False)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "unidep",
+            "conda",
+            "-f",
+            str(req),
+            "-p",
+            "linux-64",
+            "-p",
+            "osx-arm64",
+            "--separator",
+            r"\n",
+        ],
+    )
+    main()
+    assert capsys.readouterr().out.splitlines() == [
+        "sel(linux): linux-dep",
+        "shared",
+        "sel(osx): osx-dep",
+    ]
+
+
+@pytest.mark.parametrize("command", ["pip-compile", "conda-lock"])
+def test_cli_requires_extra_flag_separator(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    (tmp_path / "requirements.yaml").write_text("dependencies: [example]\n")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["unidep", command, "--directory", str(tmp_path), "stray"],
+    )
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 1
+    assert (
+        f"Separate extra flags with `--` for `unidep {command}`."
+        in capsys.readouterr().err
+    )
+    assert not (tmp_path / "requirements.in").exists()
+    assert not (tmp_path / "tmp.environment.yaml").exists()
+
+
+def test_unidep_merge_cli_optional_dependencies(tmp_path: Path) -> None:
+    req_file = tmp_path / "requirements.yaml"
+    req_file.write_text(
+        textwrap.dedent(
+            """\
+            dependencies:
+              - numpy
+            optional_dependencies:
+              docs:
+                - sphinx
+            """,
+        ),
+    )
+    output_file = tmp_path / "environment.yaml"
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(REPO_ROOT)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from unidep._cli import main; main()",
+            "merge",
+            "--directory",
+            str(tmp_path),
+            "--depth",
+            "0",
+            "--output",
+            str(output_file),
+            "--optional-dependencies",
+            "docs",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
     )
 
-    # Now call _maybe_create_conda_env_args with a non-existing environment name.
+    assert result.returncode == 0
+    merged = output_file.read_text()
+    assert "  - numpy" in merged
+    assert "  - sphinx" in merged
 
-    args = _maybe_create_conda_env_args("conda", "non-existing-env", None)
 
-    # Check that our fake_create was called (i.e. the environment creation was triggered)
-    assert created, (
-        "Expected environment creation to be triggered for non-existing env."
+def test_unidep_merge_cli_all_optional_dependencies(tmp_path: Path) -> None:
+    req_file = tmp_path / "requirements.yaml"
+    req_file.write_text(
+        textwrap.dedent(
+            """\
+            dependencies:
+              - numpy
+            optional_dependencies:
+              docs:
+                - sphinx
+              test:
+                - pytest
+            """,
+        ),
     )
-    # Also, the returned arguments should be the standard ones for a named env.
-    assert args == ["--name", "non-existing-env"]
+    output_file = tmp_path / "environment.yaml"
 
-    # Optionally, verify that our fake function printed the expected message.
-    output = capsys.readouterr().out
-    assert "Fake create called with" in output
-
-    # Now with a prefix
-    prefix = Path("/home/user/micromamba/envs/non-existing-env")
-    args = _maybe_create_conda_env_args("conda", None, prefix)
-
-    # Check that our fake_create was called (i.e. the environment creation was triggered)
-    assert created, (
-        "Expected environment creation to be triggered for non-existing env."
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(REPO_ROOT)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from unidep._cli import main; main()",
+            "merge",
+            "--directory",
+            str(tmp_path),
+            "--depth",
+            "0",
+            "--output",
+            str(output_file),
+            "--all-optional-dependencies",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
     )
-    # Also, the returned arguments should be the standard ones for a named env.
-    assert args == ["--prefix", str(prefix)]
 
-    # Optionally, verify that our fake function printed the expected message.
-    output = capsys.readouterr().out
-    assert "Fake create called with" in output
+    assert result.returncode == 0
+    merged = output_file.read_text()
+    assert "  - numpy" in merged
+    assert "  - sphinx" in merged
+    assert "  - pytest" in merged
+
+
+def test_unidep_merge_cli_rejects_unknown_optional_dependency_group(
+    tmp_path: Path,
+) -> None:
+    req_file = tmp_path / "requirements.yaml"
+    req_file.write_text(
+        textwrap.dedent(
+            """\
+            optional_dependencies:
+              docs:
+                - sphinx
+            """,
+        ),
+    )
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(REPO_ROOT)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from unidep._cli import main; main()",
+            "merge",
+            "--directory",
+            str(tmp_path),
+            "--depth",
+            "0",
+            "--optional-dependencies",
+            "dev",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        check=False,
+    )
+
+    assert result.returncode == 1
+    assert "Unknown optional dependency group(s): `dev`" in result.stdout
+    assert "Valid groups: `docs`." in result.stdout
+
+
+def test_unidep_merge_cli_rejects_mutually_exclusive_optional_flags(
+    tmp_path: Path,
+) -> None:
+    req_file = tmp_path / "requirements.yaml"
+    req_file.write_text(
+        textwrap.dedent(
+            """\
+            optional_dependencies:
+              docs:
+                - sphinx
+            """,
+        ),
+    )
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(REPO_ROOT)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from unidep._cli import main; main()",
+            "merge",
+            "--directory",
+            str(tmp_path),
+            "--depth",
+            "0",
+            "--optional-dependencies",
+            "docs",
+            "--all-optional-dependencies",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        check=False,
+    )
+
+    assert result.returncode == 2
+    assert "not allowed with argument" in result.stderr
+
+
+def test_unidep_merge_cli_optional_dependencies_across_multiple_files(
+    tmp_path: Path,
+) -> None:
+    project1 = tmp_path / "project1"
+    project1.mkdir()
+    (project1 / "requirements.yaml").write_text(
+        textwrap.dedent(
+            """\
+            dependencies:
+              - numpy
+            optional_dependencies:
+              docs:
+                - sphinx
+            """,
+        ),
+    )
+
+    project2 = tmp_path / "project2"
+    project2.mkdir()
+    (project2 / "requirements.yaml").write_text(
+        textwrap.dedent(
+            """\
+            dependencies:
+              - pandas
+            optional_dependencies:
+              test:
+                - pytest
+            """,
+        ),
+    )
+
+    output_file = tmp_path / "environment.yaml"
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(REPO_ROOT)
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from unidep._cli import main; main()",
+            "merge",
+            "--directory",
+            str(tmp_path),
+            "--depth",
+            "1",
+            "--output",
+            str(output_file),
+            "--optional-dependencies",
+            "test",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+    )
+
+    assert result.returncode == 0
+    merged = output_file.read_text()
+    assert "  - numpy" in merged
+    assert "  - pandas" in merged
+    assert "  - pytest" in merged
+    assert "  - sphinx" not in merged

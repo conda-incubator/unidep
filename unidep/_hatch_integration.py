@@ -11,9 +11,7 @@ from hatchling.metadata.plugin.interface import MetadataHookInterface
 from hatchling.plugin import hookimpl
 
 from unidep._setuptools_integration import _deps
-from unidep.utils import (
-    parse_folder_or_filename,
-)
+from unidep.utils import parse_folder_or_filename
 
 __all__ = ["UnidepRequirementsMetadataHook"]
 
@@ -27,7 +25,7 @@ class UnidepRequirementsMetadataHook(MetadataHookInterface):
         """Update the project table's metadata."""
         if "dependencies" not in metadata.get("dynamic", []):
             return
-        project_root = Path.cwd()
+        project_root = Path(self.root)
         try:
             requirements_file = parse_folder_or_filename(project_root).path
         except FileNotFoundError:

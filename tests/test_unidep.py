@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import textwrap
 from pathlib import Path, PureWindowsPath
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from ruamel.yaml import YAML
@@ -16,11 +16,14 @@ from unidep import (
     get_python_dependencies,
     parse_local_dependencies,
     parse_requirements,
-    resolve_conflicts,
     write_conda_environment_file,
 )
 from unidep._conda_env import CondaEnvironmentSpec
-from unidep._conflicts import VersionConflictError
+from unidep._conflicts import (
+    VersionConflictError,
+    _pop_unused_platforms_and_maybe_expand_none,
+    resolve_conflicts,
+)
 from unidep._setuptools_integration import _path_to_file_uri
 from unidep.platform_definitions import Platform, Spec
 from unidep.utils import is_pip_installable
@@ -28,12 +31,9 @@ from unidep.utils import is_pip_installable
 from .helpers import maybe_as_toml
 
 if TYPE_CHECKING:
-    import sys
+    from typing import Literal
 
-    if sys.version_info >= (3, 8):
-        from typing import Literal
-    else:  # pragma: no cover
-        from typing_extensions import Literal
+    from unidep.platform_definitions import CondaPip
 
 
 REPO_ROOT = Path(__file__).parent.parent
@@ -187,13 +187,10 @@ def test_generate_conda_env_file(
 ) -> None:
     output_file = tmp_path / "environment.yaml"
     requirements = parse_requirements(*setup_test_files, verbose=verbose)
-    resolved = resolve_conflicts(
-        requirements.requirements,
-        requirements.platforms,
-    )
     env_spec = create_conda_env_specification(
-        resolved,
+        requirements.dependency_entries,
         requirements.channels,
+        requirements.pip_indices,
         requirements.platforms,
     )
 
@@ -211,13 +208,10 @@ def test_generate_conda_env_stdout(
     capsys: pytest.CaptureFixture,
 ) -> None:
     requirements = parse_requirements(*setup_test_files)
-    resolved = resolve_conflicts(
-        requirements.requirements,
-        requirements.platforms,
-    )
     env_spec = create_conda_env_specification(
-        resolved,
+        requirements.dependency_entries,
         requirements.channels,
+        requirements.pip_indices,
         requirements.platforms,
     )
     write_conda_environment_file(env_spec, output_file=None)
@@ -247,18 +241,15 @@ def test_create_conda_env_specification_platforms(
     )
     p = maybe_as_toml(toml_or_yaml, p)
     requirements = parse_requirements(p)
-    resolved = resolve_conflicts(
-        requirements.requirements,
-        requirements.platforms,
-    )
     env_spec = create_conda_env_specification(
-        resolved,
+        requirements.dependency_entries,
         requirements.channels,
+        requirements.pip_indices,
         requirements.platforms,
     )
     assert env_spec.conda == [
-        {"sel(osx)": "yolo"},
         {"sel(linux)": "foo"},
+        {"sel(osx)": "yolo"},
         {"sel(win)": "bar"},
     ]
     expected_pip = [
@@ -269,23 +260,21 @@ def test_create_conda_env_specification_platforms(
 
     # Test on two platforms
     platforms: list[Platform] = ["osx-arm64", "win-64"]
-    resolved = resolve_conflicts(
-        requirements.requirements,
-        platforms,
-    )
 
     env_spec = create_conda_env_specification(
-        resolved,
+        requirements.dependency_entries,
         requirements.channels,
+        requirements.pip_indices,
         platforms,
     )
     assert env_spec.conda == [{"sel(osx)": "yolo"}, {"sel(win)": "bar"}]
-    assert env_spec.pip == expected_pip
+    assert sorted(env_spec.pip) == sorted(expected_pip)
 
     # Test with comment selector
     env_spec = create_conda_env_specification(
-        resolved,
+        requirements.dependency_entries,
         requirements.channels,
+        requirements.pip_indices,
         platforms,
         selector="comment",
     )
@@ -320,12 +309,40 @@ def test_verbose_output(tmp_path: Path, capsys: pytest.CaptureFixture) -> None:
     assert str(f) in captured.out
 
     write_conda_environment_file(
-        CondaEnvironmentSpec(channels=[], platforms=[], conda=[], pip=[]),
+        CondaEnvironmentSpec(
+            channels=[],
+            pip_indices=[],
+            platforms=[],
+            conda=[],
+            pip=[],
+        ),
         verbose=True,
     )
     captured = capsys.readouterr()
     assert "Generating environment file at" in captured.out
     assert "Environment file generated successfully." in captured.out
+
+
+def test_create_conda_env_specification_rejects_resolved_dict_input() -> None:
+    resolved: Any = {}
+    with pytest.raises(
+        TypeError,
+        match="now requires dependency entries",
+    ):
+        create_conda_env_specification(resolved, [], [])
+
+
+def test_pop_unused_platforms_removes_non_requested_platform() -> None:
+    linux_spec = Spec(name="foo", which="conda", identifier="linux")
+    osx_spec = Spec(name="foo", which="conda", identifier="osx")
+    platform_data: dict[Platform | None, dict[CondaPip, list[Spec]]] = {
+        "linux-64": {"conda": [linux_spec]},
+        "osx-arm64": {"conda": [osx_spec]},
+    }
+
+    _pop_unused_platforms_and_maybe_expand_none(platform_data, ["osx-arm64"])
+
+    assert platform_data == {"osx-arm64": {"conda": [osx_spec]}}
 
 
 def test_extract_python_requires(setup_test_files: tuple[Path, Path]) -> None:
@@ -742,7 +759,10 @@ def test_filter_pip_and_conda(
         },
     }
     # Pip
-    python_deps = filter_python_dependencies(resolved)
+    python_deps = filter_python_dependencies(
+        requirements.dependency_entries,
+        requirements.platforms,
+    )
     assert python_deps == [
         "common_package; sys_platform == 'linux' or sys_platform == 'darwin'",
         "package3",
@@ -752,8 +772,9 @@ def test_filter_pip_and_conda(
 
     # Conda
     conda_env_spec = create_conda_env_specification(
-        resolved,
+        requirements.dependency_entries,
         channels=requirements.channels,
+        pip_indices=requirements.pip_indices,
         platforms=requirements.platforms,
     )
 
@@ -769,11 +790,13 @@ def test_filter_pip_and_conda(
             {"sel(linux)": "shared_package"},
         ],
     )
-    assert conda_env_spec.pip == [
-        "package3",
-        "package4; sys_platform == 'linux' or sys_platform == 'darwin'",
-        "shared_package; sys_platform == 'win32' and platform_machine == 'AMD64'",
-    ]
+    assert sorted(conda_env_spec.pip) == sorted(
+        [
+            "package3",
+            "package4; sys_platform == 'linux' or sys_platform == 'darwin'",
+            "shared_package; sys_platform == 'win32' and platform_machine == 'AMD64'",
+        ],
+    )
 
 
 @pytest.mark.parametrize("toml_or_yaml", ["toml", "yaml"])
@@ -872,14 +895,18 @@ def test_duplicates_with_version(
         },
     }
     env_spec = create_conda_env_specification(
-        resolved,
+        requirements.dependency_entries,
         requirements.channels,
+        requirements.pip_indices,
         requirements.platforms,
     )
-    assert env_spec.conda == [{"sel(linux)": "foo >1"}, "bar"]
+    assert env_spec.conda == ["bar", {"sel(linux)": "foo >1"}]
     assert env_spec.pip == []
 
-    python_deps = filter_python_dependencies(resolved)
+    python_deps = filter_python_dependencies(
+        requirements.dependency_entries,
+        requirements.platforms,
+    )
     assert python_deps == [
         "bar",
         "foo >1; sys_platform == 'linux' and platform_machine == 'x86_64'",
@@ -987,29 +1014,33 @@ def test_duplicates_different_platforms(
         },
     }
     env_spec = create_conda_env_specification(
-        resolved,
+        requirements.dependency_entries,
         requirements.channels,
+        requirements.pip_indices,
         requirements.platforms,
     )
-    assert env_spec.conda == [{"sel(linux)": "foo >1,<=2"}]
+    assert env_spec.conda == [{"sel(linux)": "foo <=2,>1"}]
     assert env_spec.pip == []
 
-    python_deps = filter_python_dependencies(resolved)
+    python_deps = filter_python_dependencies(
+        requirements.dependency_entries,
+        requirements.platforms,
+    )
     assert python_deps == [
-        "foo <=2; sys_platform == 'linux' and platform_machine == 'aarch64'",
-        "foo <=2; sys_platform == 'linux' and platform_machine == 'ppc64le'",
-        "foo >1,<=2; sys_platform == 'linux' and platform_machine == 'x86_64'",
+        "foo <=2,>1; sys_platform == 'linux' and platform_machine == 'x86_64'",
+        "foo <=2; sys_platform == 'linux' and platform_machine == 'aarch64' or "
+        "sys_platform == 'linux' and platform_machine == 'ppc64le'",
     ]
 
     # now only use linux-64
     platforms: list[Platform] = ["linux-64"]
-    resolved = resolve_conflicts(requirements.requirements, platforms)
     env_spec = create_conda_env_specification(
-        resolved,
+        requirements.dependency_entries,
         requirements.channels,
+        requirements.pip_indices,
         platforms,
     )
-    assert env_spec.conda == ["foo >1,<=2"]
+    assert env_spec.conda == ["foo <=2,>1"]
     assert env_spec.pip == []
 
 
@@ -1150,8 +1181,9 @@ def test_expand_none_with_different_platforms(
         },
     }
     env_spec = create_conda_env_specification(
-        resolved,
+        requirements.dependency_entries,
         requirements.channels,
+        requirements.pip_indices,
         requirements.platforms,
     )
     assert env_spec.conda == [
@@ -1162,13 +1194,16 @@ def test_expand_none_with_different_platforms(
 
     assert env_spec.pip == []
 
-    python_deps = filter_python_dependencies(resolved)
+    python_deps = filter_python_dependencies(
+        requirements.dependency_entries,
+        requirements.platforms,
+    )
     assert python_deps == [
-        "foo <3; sys_platform == 'darwin' and platform_machine == 'arm64'",
-        "foo <3; sys_platform == 'darwin' and platform_machine == 'x86_64'",
-        "foo <3; sys_platform == 'linux' and platform_machine == 'aarch64'",
-        "foo <3; sys_platform == 'linux' and platform_machine == 'ppc64le'",
-        "foo <3; sys_platform == 'win32' and platform_machine == 'AMD64'",
+        "foo <3; sys_platform == 'linux' and platform_machine == 'aarch64' or "
+        "sys_platform == 'linux' and platform_machine == 'ppc64le' or "
+        "sys_platform == 'darwin' and platform_machine == 'x86_64' or "
+        "sys_platform == 'darwin' and platform_machine == 'arm64' or "
+        "sys_platform == 'win32' and platform_machine == 'AMD64'",
         "foo >1,<3; sys_platform == 'linux' and platform_machine == 'x86_64'",
     ]
 
@@ -1206,8 +1241,7 @@ def test_different_pins_on_conda_and_pip(
             ),
         ],
     }
-    with pytest.warns(UserWarning, match="Version Pinning Conflict"):
-        resolved = resolve_conflicts(requirements.requirements, requirements.platforms)
+    resolved = resolve_conflicts(requirements.requirements, requirements.platforms)
     assert resolved == {
         "foo": {
             None: {
@@ -1227,15 +1261,19 @@ def test_different_pins_on_conda_and_pip(
         },
     }
     env_spec = create_conda_env_specification(
-        resolved,
+        requirements.dependency_entries,
         requirements.channels,
+        requirements.pip_indices,
         requirements.platforms,
     )
     assert env_spec.conda == ["foo <1"]
 
     assert env_spec.pip == []
 
-    python_deps = filter_python_dependencies(resolved)
+    python_deps = filter_python_dependencies(
+        requirements.dependency_entries,
+        requirements.platforms,
+    )
     assert python_deps == ["foo >1"]
 
 
@@ -1257,16 +1295,37 @@ def test_pip_pinned_conda_not(
     p = maybe_as_toml(toml_or_yaml, p)
     requirements = parse_requirements(p, verbose=False)
     resolved = resolve_conflicts(requirements.requirements, requirements.platforms)
+    assert resolved == {
+        "foo": {
+            None: {
+                "conda": Spec(
+                    name="foo",
+                    which="conda",
+                    identifier="17e5d607",
+                ),
+                "pip": Spec(
+                    name="foo",
+                    which="pip",
+                    pin=">1",
+                    identifier="17e5d607",
+                ),
+            },
+        },
+    }
     env_spec = create_conda_env_specification(
-        resolved,
+        requirements.dependency_entries,
         requirements.channels,
+        requirements.pip_indices,
         requirements.platforms,
     )
     assert env_spec.conda == []
 
     assert env_spec.pip == ["foo >1"]
 
-    python_deps = filter_python_dependencies(resolved)
+    python_deps = filter_python_dependencies(
+        requirements.dependency_entries,
+        requirements.platforms,
+    )
     assert python_deps == ["foo >1"]
 
 
@@ -1288,17 +1347,67 @@ def test_conda_pinned_pip_not(
     p = maybe_as_toml(toml_or_yaml, p)
     requirements = parse_requirements(p, verbose=False)
     resolved = resolve_conflicts(requirements.requirements, requirements.platforms)
+    assert resolved == {
+        "foo": {
+            None: {
+                "conda": Spec(
+                    name="foo",
+                    which="conda",
+                    pin=">1",
+                    identifier="17e5d607",
+                ),
+                "pip": Spec(
+                    name="foo",
+                    which="pip",
+                    identifier="17e5d607",
+                ),
+            },
+        },
+    }
     env_spec = create_conda_env_specification(
-        resolved,
+        requirements.dependency_entries,
         requirements.channels,
+        requirements.pip_indices,
         requirements.platforms,
     )
     assert env_spec.conda == ["foo >1"]
 
     assert env_spec.pip == []
 
-    python_deps = filter_python_dependencies(resolved)
-    assert python_deps == []
+    python_deps = filter_python_dependencies(
+        requirements.dependency_entries,
+        requirements.platforms,
+    )
+    assert python_deps == ["foo"]
+
+
+@pytest.mark.parametrize("toml_or_yaml", ["toml", "yaml"])
+def test_get_python_dependencies_preserves_platform_specific_pip_with_pinned_conda(
+    tmp_path: Path,
+    toml_or_yaml: Literal["toml", "yaml"],
+) -> None:
+    p = tmp_path / "requirements.yaml"
+    p.write_text(
+        textwrap.dedent(
+            """\
+            platforms:
+                - linux-64
+                - osx-arm64
+            dependencies:
+                - conda: mypackage >=1.0 variant* # [linux64]
+                  pip: mypackage # [linux64]
+                - mypackage # [arm64]
+            """,
+        ),
+    )
+    p = maybe_as_toml(toml_or_yaml, p)
+
+    deps = get_python_dependencies(p, verbose=False)
+
+    assert deps.dependencies == [
+        "mypackage; sys_platform == 'linux' and platform_machine == 'x86_64' "
+        "or sys_platform == 'darwin' and platform_machine == 'arm64'",
+    ]
 
 
 @pytest.mark.parametrize("toml_or_yaml", ["toml", "yaml"])
@@ -1317,8 +1426,10 @@ def test_filter_python_dependencies_with_platforms(
     )
     p = maybe_as_toml(toml_or_yaml, p)
     requirements = parse_requirements(p, verbose=False)
-    resolved = resolve_conflicts(requirements.requirements, ["linux-64"])
-    python_deps = filter_python_dependencies(resolved)
+    python_deps = filter_python_dependencies(
+        requirements.dependency_entries,
+        ["linux-64"],
+    )
     assert python_deps == [
         "foo; sys_platform == 'linux' and platform_machine == 'x86_64'",
     ]
@@ -1340,10 +1451,10 @@ def test_conda_with_comments(
     )
     p = maybe_as_toml(toml_or_yaml, p)
     requirements = parse_requirements(p, verbose=False)
-    resolved = resolve_conflicts(requirements.requirements, requirements.platforms)
     env_spec = create_conda_env_specification(
-        resolved,
+        requirements.dependency_entries,
         requirements.channels,
+        requirements.pip_indices,
         requirements.platforms,
         selector="comment",
     )
@@ -1371,16 +1482,19 @@ def test_duplicate_names(toml_or_yaml: Literal["toml", "yaml"], tmp_path: Path) 
     )
     p = maybe_as_toml(toml_or_yaml, p)
     requirements = parse_requirements(p, verbose=False)
-    resolved = resolve_conflicts(requirements.requirements, requirements.platforms)
     env_spec = create_conda_env_specification(
-        resolved,
+        requirements.dependency_entries,
         requirements.channels,
+        requirements.pip_indices,
         requirements.platforms,
     )
     assert env_spec.conda == ["flatbuffers", "python-flatbuffers"]
     assert env_spec.pip == []
 
-    python_deps = filter_python_dependencies(resolved)
+    python_deps = filter_python_dependencies(
+        requirements.dependency_entries,
+        requirements.platforms,
+    )
     assert python_deps == ["flatbuffers"]
 
 
@@ -1401,10 +1515,10 @@ def test_conflicts_when_selector_comment(
     )
     p = maybe_as_toml(toml_or_yaml, p)
     requirements = parse_requirements(p, verbose=False)
-    resolved = resolve_conflicts(requirements.requirements, requirements.platforms)
     env_spec = create_conda_env_specification(
-        resolved,
+        requirements.dependency_entries,
         requirements.channels,
+        requirements.pip_indices,
         requirements.platforms,
         selector="comment",
     )
@@ -1432,19 +1546,19 @@ def test_conflicts_when_selector_comment(
     )
     p = maybe_as_toml(toml_or_yaml, p)
     requirements = parse_requirements(p, verbose=False)
-    resolved = resolve_conflicts(requirements.requirements, requirements.platforms)
     env_spec = create_conda_env_specification(
-        resolved,
+        requirements.dependency_entries,
         requirements.channels,
+        requirements.pip_indices,
         requirements.platforms,
         selector="comment",
     )
     assert env_spec.conda == [
-        "foo <2,>1",
-        "foo <2,>1",
-        "foo <2,>1",
-        "foo <2,>1",
-        "foo <2,>1",
+        "foo >1,<2",
+        "foo >1,<2",
+        "foo >1,<2",
+        "foo >1,<2",
+        "foo >1,<2",
         "foo >1",
     ]
     assert env_spec.pip == []
@@ -1453,11 +1567,11 @@ def test_conflicts_when_selector_comment(
 
     with (tmp_path / "environment.yaml").open() as f:
         text = "".join(f.readlines())
-        assert "- foo <2,>1  # [linux64]" in text
-        assert "- foo <2,>1 # [osx64]" in text
-        assert "- foo <2,>1 # [arm64]" in text
-        assert "- foo <2,>1 # [aarch64]" in text
-        assert "- foo <2,>1 # [ppc64le]" in text
+        assert "- foo >1,<2  # [linux64]" in text
+        assert "- foo >1,<2 # [osx64]" in text
+        assert "- foo >1,<2 # [arm64]" in text
+        assert "- foo >1,<2 # [aarch64]" in text
+        assert "- foo >1,<2 # [ppc64le]" in text
         assert "- foo >1 # [win64]" in text
 
 
@@ -1481,17 +1595,20 @@ def test_platforms_section_in_yaml(
     )
     p = maybe_as_toml(toml_or_yaml, p)
     requirements = parse_requirements(p, verbose=False)
-    resolved = resolve_conflicts(requirements.requirements, requirements.platforms)
     env_spec = create_conda_env_specification(
-        resolved,
+        requirements.dependency_entries,
         requirements.channels,
+        requirements.pip_indices,
         requirements.platforms,
         selector="sel",
     )
     assert env_spec.conda == ["foo"]
     assert env_spec.pip == []
     assert env_spec.platforms == ["linux-64", "osx-arm64"]
-    python_deps = filter_python_dependencies(resolved)
+    python_deps = filter_python_dependencies(
+        requirements.dependency_entries,
+        requirements.platforms,
+    )
     assert python_deps == ["foo"]
 
 
@@ -1519,18 +1636,21 @@ def test_platforms_section_in_yaml_similar_platforms(
     )
     p = maybe_as_toml(toml_or_yaml, p)
     requirements = parse_requirements(p, verbose=False)
-    resolved = resolve_conflicts(requirements.requirements, requirements.platforms)
-    with pytest.warns(UserWarning, match="Dependency Conflict on"):
-        env_spec = create_conda_env_specification(
-            resolved,
+    with pytest.raises(
+        ValueError,
+        match="Use selector='comment' instead",
+    ):
+        create_conda_env_specification(
+            requirements.dependency_entries,
             requirements.channels,
+            requirements.pip_indices,
             requirements.platforms,
             selector="sel",
         )
-    assert env_spec.conda == ["foo", {"sel(linux)": "yolo <1"}]
-    assert env_spec.pip == []
-    assert env_spec.platforms == ["linux-64", "linux-aarch64"]
-    python_deps = filter_python_dependencies(resolved)
+    python_deps = filter_python_dependencies(
+        requirements.dependency_entries,
+        requirements.platforms,
+    )
     assert python_deps == [
         "foo",
         "yolo <1; sys_platform == 'linux' and platform_machine == 'aarch64'",
@@ -1539,8 +1659,9 @@ def test_platforms_section_in_yaml_similar_platforms(
 
     # Test with comment selector
     env_spec = create_conda_env_specification(
-        resolved,
+        requirements.dependency_entries,
         requirements.channels,
+        requirements.pip_indices,
         requirements.platforms,
         selector="comment",
     )
@@ -1577,10 +1698,10 @@ def test_conda_with_non_platform_comment(
     )
     p = maybe_as_toml(toml_or_yaml, p)
     requirements = parse_requirements(p, verbose=False)
-    resolved = resolve_conflicts(requirements.requirements, requirements.platforms)
     env_spec = create_conda_env_specification(
-        resolved,
+        requirements.dependency_entries,
         requirements.channels,
+        requirements.pip_indices,
         requirements.platforms,
         selector="comment",
     )
@@ -1663,8 +1784,9 @@ def test_pip_and_conda_different_name_on_linux64(
     }
     assert resolved == expected_resolved
     env_spec = create_conda_env_specification(
-        resolved,
+        requirements.dependency_entries,
         requirements.channels,
+        requirements.pip_indices,
         requirements.platforms,
     )
     assert env_spec.conda == ["cuquantum-python"]
@@ -1869,20 +1991,20 @@ def test_duplicate_names_different_platforms(
         ],
     }
     platforms_arm64: list[Platform] = ["osx-arm64"]
-    resolved = resolve_conflicts(requirements.requirements, platforms_arm64)
     env_spec = create_conda_env_specification(
-        resolved,
+        requirements.dependency_entries,
         requirements.channels,
+        requirements.pip_indices,
         platforms_arm64,
     )
     assert env_spec.conda == []
     assert env_spec.pip == ["ray"]
 
     platforms_linux64: list[Platform] = ["linux-64"]
-    resolved = resolve_conflicts(requirements.requirements, platforms_linux64)
     env_spec = create_conda_env_specification(
-        resolved,
+        requirements.dependency_entries,
         requirements.channels,
+        requirements.pip_indices,
         platforms_linux64,
     )
     assert env_spec.conda == ["ray-core"]
@@ -1909,14 +2031,47 @@ def test_with_unused_platform(
     p = maybe_as_toml(toml_or_yaml, p)
     requirements = parse_requirements(p, verbose=False)
     platforms: list[Platform] = ["linux-64"]
-    resolved = resolve_conflicts(requirements.requirements, platforms)
     env_spec = create_conda_env_specification(
-        resolved,
+        requirements.dependency_entries,
         requirements.channels,
+        requirements.pip_indices,
         platforms,
         selector="comment",
     )
     assert env_spec.conda == ["adaptive", "rsync-time-machine >1,<3"]
+    assert env_spec.pip == []
+
+
+@pytest.mark.parametrize("toml_or_yaml", ["toml", "yaml"])
+def test_sel_selector_merges_explicit_platform_pinnings(
+    tmp_path: Path,
+    toml_or_yaml: Literal["toml", "yaml"],
+) -> None:
+    p = tmp_path / "requirements.yaml"
+    p.write_text(
+        textwrap.dedent(
+            """\
+            platforms:
+              - linux-64
+              - linux-aarch64
+              - linux-ppc64le
+            dependencies:
+              - foo >1 # [linux64]
+              - foo <=2 # [aarch64]
+              - foo <=2 # [ppc64le]
+            """,
+        ),
+    )
+    p = maybe_as_toml(toml_or_yaml, p)
+
+    requirements = parse_requirements(p, verbose=False)
+    env_spec = create_conda_env_specification(
+        requirements.dependency_entries,
+        requirements.channels,
+        requirements.platforms,
+        selector="sel",
+    )
+    assert env_spec.conda == [{"sel(linux)": "foo >1,<=2"}]
     assert env_spec.pip == []
 
 
@@ -1941,9 +2096,32 @@ def test_pip_with_pinning(
     requirements = parse_requirements(p1, verbose=False)
     with pytest.raises(
         VersionConflictError,
-        match="Invalid version pinning '==0.25.2.1' for 'qiskit-terra'",
+        match=r"Invalid version pinning '==0\.25\.2\.1' for 'qiskit-terra'",
     ):
         resolve_conflicts(requirements.requirements, requirements.platforms)
+    with pytest.raises(
+        VersionConflictError,
+        match=(
+            r"Multiple exact version pinnings found: ==0\.25\.2\.1, ==0\.25\.2\.2 "
+            r"for `qiskit-terra`"
+        ),
+    ):
+        create_conda_env_specification(
+            requirements.dependency_entries,
+            requirements.channels,
+            requirements.platforms,
+        )
+    with pytest.raises(
+        VersionConflictError,
+        match=(
+            r"Multiple exact version pinnings found: ==0\.25\.2\.1, ==0\.25\.2\.2 "
+            r"for `qiskit-terra`"
+        ),
+    ):
+        filter_python_dependencies(
+            requirements.dependency_entries,
+            requirements.platforms,
+        )
 
     p2 = tmp_path / "p2" / "requirements.yaml"
     p2.parent.mkdir()
@@ -1959,10 +2137,10 @@ def test_pip_with_pinning(
     p2 = maybe_as_toml(toml_or_yaml, p2)
 
     requirements = parse_requirements(p2, verbose=False)
-    resolved = resolve_conflicts(requirements.requirements, requirements.platforms)
     env_spec = create_conda_env_specification(
-        resolved,
+        requirements.dependency_entries,
         requirements.channels,
+        requirements.pip_indices,
         requirements.platforms,
     )
     assert env_spec.conda == []
@@ -2019,7 +2197,7 @@ def test_pip_with_pinning_special_case_wildcard(
 
     with pytest.raises(
         VersionConflictError,
-        match="['* cuda*', '* cpu*']",
+        match=r"Invalid version pinning '\* cuda\*'",
     ):
         resolve_conflicts(requirements.requirements, requirements.platforms)
 
@@ -2270,6 +2448,229 @@ def test_pip_dep_with_extras(
             },
         },
     }
+    env_spec = create_conda_env_specification(
+        requirements.dependency_entries,
+        requirements.channels,
+        requirements.platforms,
+    )
+    assert env_spec.conda == []
+    assert env_spec.pip == ["adaptive[notebook]"]
+
+    python_deps = filter_python_dependencies(
+        requirements.dependency_entries,
+        requirements.platforms,
+    )
+    assert python_deps == ["adaptive[notebook]"]
+
+
+@pytest.mark.parametrize("toml_or_yaml", ["toml", "yaml"])
+def test_explicit_conda_pip_pair_with_different_names_prefers_pinned_pip(
+    tmp_path: Path,
+    toml_or_yaml: Literal["toml", "yaml"],
+) -> None:
+    p = tmp_path / "requirements.yaml"
+    p.write_text(
+        textwrap.dedent(
+            """\
+            dependencies:
+                - conda: python-graphviz
+                  pip: graphviz >1
+            """,
+        ),
+    )
+    p = maybe_as_toml(toml_or_yaml, p)
+
+    requirements = parse_requirements(p, verbose=False)
+
+    env_spec = create_conda_env_specification(
+        requirements.dependency_entries,
+        requirements.channels,
+        requirements.platforms,
+    )
+    assert env_spec.conda == []
+    assert env_spec.pip == ["graphviz >1"]
+
+    python_deps = filter_python_dependencies(
+        requirements.dependency_entries,
+        requirements.platforms,
+    )
+    assert python_deps == ["graphviz >1"]
+
+
+@pytest.mark.parametrize("toml_or_yaml", ["toml", "yaml"])
+def test_same_source_final_collisions_merge_pip_extras(
+    tmp_path: Path,
+    toml_or_yaml: Literal["toml", "yaml"],
+) -> None:
+    p = tmp_path / "requirements.yaml"
+    p.write_text(
+        textwrap.dedent(
+            """\
+            dependencies:
+                - pip: foo[dev]
+                - conda: bar
+                  pip: foo[test]
+            """,
+        ),
+    )
+    p = maybe_as_toml(toml_or_yaml, p)
+
+    requirements = parse_requirements(p, verbose=False)
+    env_spec = create_conda_env_specification(
+        requirements.dependency_entries,
+        requirements.channels,
+        requirements.platforms,
+    )
+    assert env_spec.conda == []
+    assert env_spec.pip == ["foo[dev,test]"]
+
+    python_deps = filter_python_dependencies(
+        requirements.dependency_entries,
+        requirements.platforms,
+    )
+    assert python_deps == ["foo[dev,test]"]
+
+
+@pytest.mark.parametrize("toml_or_yaml", ["toml", "yaml"])
+def test_cross_source_final_collisions_raise_for_conda_like_outputs(
+    tmp_path: Path,
+    toml_or_yaml: Literal["toml", "yaml"],
+) -> None:
+    p = tmp_path / "requirements.yaml"
+    p.write_text(
+        textwrap.dedent(
+            """\
+            dependencies:
+                - foo
+                - conda: bar
+                  pip: foo >1
+            """,
+        ),
+    )
+    p = maybe_as_toml(toml_or_yaml, p)
+
+    requirements = parse_requirements(p, verbose=False)
+    with pytest.raises(ValueError, match="Final Dependency Collision"):
+        create_conda_env_specification(
+            requirements.dependency_entries,
+            requirements.channels,
+            requirements.platforms,
+        )
+
+    python_deps = filter_python_dependencies(
+        requirements.dependency_entries,
+        requirements.platforms,
+    )
+    assert python_deps == ["foo >1"]
+
+
+@pytest.mark.parametrize("toml_or_yaml", ["toml", "yaml"])
+def test_same_name_cross_family_collisions_choose_deterministically(
+    tmp_path: Path,
+    toml_or_yaml: Literal["toml", "yaml"],
+) -> None:
+    p = tmp_path / "requirements.yaml"
+    p.write_text(
+        textwrap.dedent(
+            """\
+            dependencies:
+                - conda: foo
+                - pip: foo >1
+            platforms:
+                - linux-64
+            """,
+        ),
+    )
+    p = maybe_as_toml(toml_or_yaml, p)
+
+    requirements = parse_requirements(p, verbose=False)
+    env_spec = create_conda_env_specification(
+        requirements.dependency_entries,
+        requirements.channels,
+        requirements.platforms,
+    )
+    assert env_spec.conda == []
+    assert env_spec.pip == ["foo >1"]
+
+    python_deps = filter_python_dependencies(
+        requirements.dependency_entries,
+        requirements.platforms,
+    )
+    assert python_deps == ["foo >1"]
+
+
+@pytest.mark.parametrize("toml_or_yaml", ["toml", "yaml"])
+def test_pip_pep440_constraints_fall_back_to_explicit_joined_string(
+    tmp_path: Path,
+    toml_or_yaml: Literal["toml", "yaml"],
+) -> None:
+    p = tmp_path / "requirements.yaml"
+    p.write_text(
+        textwrap.dedent(
+            """\
+            dependencies:
+                - pip: pkg ~=1.0
+                - pip: pkg <2
+            """,
+        ),
+    )
+    p = maybe_as_toml(toml_or_yaml, p)
+
+    requirements = parse_requirements(p, verbose=False)
+    env_spec = create_conda_env_specification(
+        requirements.dependency_entries,
+        requirements.channels,
+        requirements.platforms,
+    )
+    assert env_spec.conda == []
+    assert env_spec.pip == ["pkg ~=1.0,<2"]
+
+    python_deps = filter_python_dependencies(
+        requirements.dependency_entries,
+        requirements.platforms,
+    )
+    assert python_deps == ["pkg ~=1.0,<2"]
+
+
+@pytest.mark.parametrize("toml_or_yaml", ["toml", "yaml"])
+@pytest.mark.parametrize(
+    ("first_pin", "second_pin"),
+    [
+        (">1", "<1"),
+        ("~=1.0", "<1"),
+        ("==1", "!=1"),
+    ],
+)
+def test_pip_contradictory_pep440_constraints_raise(
+    tmp_path: Path,
+    toml_or_yaml: Literal["toml", "yaml"],
+    first_pin: str,
+    second_pin: str,
+) -> None:
+    p = tmp_path / "requirements.yaml"
+    p.write_text(
+        textwrap.dedent(
+            f"""\
+            dependencies:
+                - pip: pkg {first_pin}
+                - pip: pkg {second_pin}
+            """,
+        ),
+    )
+    p = maybe_as_toml(toml_or_yaml, p)
+
+    requirements = parse_requirements(p, verbose=False)
+    with pytest.raises(VersionConflictError):
+        create_conda_env_specification(
+            requirements.dependency_entries,
+            requirements.channels,
+            requirements.platforms,
+        )
+    with pytest.raises(VersionConflictError):
+        filter_python_dependencies(
+            requirements.dependency_entries,
+            requirements.platforms,
+        )
 
 
 @pytest.mark.parametrize("toml_or_yaml", ["toml", "yaml"])
@@ -2470,3 +2871,71 @@ def test_optional_dependencies_with_version_specifier(
     )
     assert resolved.keys() == {"adaptive"}
     assert resolved["adaptive"][None]["conda"].pin == "=0.13.2"
+
+
+def test_sel_rejects_conda_dependency_covering_only_one_active_linux_arch(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "requirements.yaml"
+    path.write_text(
+        "platforms: [linux-64, linux-aarch64]\ndependencies: [foo:linux64]\n",
+    )
+    parsed = parse_requirements(path)
+    with pytest.raises(
+        ValueError,
+        match=r"foo.*some 'linux' platforms.*selector='comment'",
+    ):
+        create_conda_env_specification(parsed.dependency_entries, [], parsed.platforms)
+    env_spec = create_conda_env_specification(
+        parsed.dependency_entries,
+        [],
+        parsed.platforms,
+        selector="comment",
+    )
+    assert env_spec.conda == ["foo"]
+    assert "[linux64]" in env_spec.conda.ca.items[0][0].value  # type: ignore[attr-defined]
+
+
+@pytest.mark.parametrize("prefix", ["=1.26", "=1.26.*"])
+def test_sel_rejects_incompatible_conda_prefix_across_linux_arches(
+    tmp_path: Path,
+    prefix: str,
+) -> None:
+    path = tmp_path / "requirements.yaml"
+    path.write_text(
+        "platforms: [linux-64, linux-aarch64]\n"
+        f"dependencies: ['numpy {prefix}:linux64', 'numpy >=2:aarch64']\n",
+    )
+    parsed = parse_requirements(path)
+    with pytest.raises(ValueError, match=r"sel\(\.\.\.\).*linux.*selector='comment'"):
+        create_conda_env_specification(
+            parsed.dependency_entries,
+            [],
+            parsed.platforms,
+            selector="sel",
+        )
+    env_spec = create_conda_env_specification(
+        parsed.dependency_entries,
+        [],
+        parsed.platforms,
+        selector="comment",
+    )
+    assert set(env_spec.conda) == {f"numpy {prefix}", "numpy >=2"}
+
+
+@pytest.mark.parametrize("prefix", ["=3.14.0rc2", "=3.14.*"])
+def test_conda_exports_prerelease_or_wildcard_prefix_with_bound(
+    tmp_path: Path,
+    prefix: str,
+) -> None:
+    path = tmp_path / "requirements.yaml"
+    path.write_text(
+        f"platforms: [linux-64]\ndependencies: ['python {prefix}', 'python >=3.13']\n",
+    )
+    parsed = parse_requirements(path)
+    env_spec = create_conda_env_specification(
+        parsed.dependency_entries,
+        [],
+        parsed.platforms,
+    )
+    assert env_spec.conda == [f"python >=3.13,{prefix}"]

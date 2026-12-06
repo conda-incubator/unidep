@@ -1,0 +1,285 @@
+"""Exercise pip indices through UniDep's install, merge, and lock paths."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from contextlib import nullcontext
+from textwrap import dedent
+from typing import TYPE_CHECKING
+from unittest.mock import patch
+
+import pytest
+import yaml
+
+from unidep._cli import _install_command, _merge_command
+from unidep._conda_lock import _conda_lock_global
+from unidep._pip_indices import MissingPipIndexEnvironmentVariablesError
+
+if TYPE_CHECKING:
+    from pathlib import Path
+    from typing import NoReturn
+
+PRIVATE_INDEX = "https://user:${UNIDEP_TEST_TOKEN}@private.example/simple/"
+PUBLIC_INDEX = "https://pypi.org/simple/"
+
+
+@pytest.fixture
+def index_projects(tmp_path: Path) -> list[Path]:
+    first = tmp_path / "requirements.yaml"
+    first.write_text(
+        dedent(f"""\
+        pip_indices:
+          - {PRIVATE_INDEX}
+        dependencies:
+          - pip: private-package
+        """),
+    )
+    second = tmp_path / "second" / "requirements.yaml"
+    second.parent.mkdir()
+    second.write_text(
+        dedent(f"""\
+        pip_indices:
+          - {PUBLIC_INDEX}
+          - {PRIVATE_INDEX}
+        dependencies:
+          - pip: public-package
+        """),
+    )
+    return [first, second]
+
+
+def test_merge_preserves_unset_indices_in_file_order(
+    index_projects: list[Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("UNIDEP_TEST_TOKEN", raising=False)
+    output = tmp_path / "environment.yaml"
+    _merge_command(
+        depth=1,
+        directory=tmp_path,
+        files=index_projects,
+        name="merged",
+        output=output,
+        stdout=False,
+        selector="sel",
+        platforms=["linux-64"],
+        ignore_pins=[],
+        skip_dependencies=[],
+        overwrite_pins=[],
+        verbose=False,
+    )
+
+    spec = yaml.safe_load(output.read_text())
+    assert spec["pip-repositories"] == [PRIVATE_INDEX, PUBLIC_INDEX]
+    assert {"pip": ["private-package", "public-package"]} in spec["dependencies"]
+
+
+@pytest.mark.parametrize("token_is_set", [False, True])
+def test_global_lock_validates_indices_before_writing_environment(
+    index_projects: list[Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    token_is_set: bool,  # noqa: FBT001
+) -> None:
+    if token_is_set:
+        monkeypatch.setenv("UNIDEP_TEST_TOKEN", "example-secret")
+    else:
+        monkeypatch.delenv("UNIDEP_TEST_TOKEN", raising=False)
+    expected = (
+        nullcontext()
+        if token_is_set
+        else pytest.raises(
+            MissingPipIndexEnvironmentVariablesError,
+            match="UNIDEP_TEST_TOKEN",
+        )
+    )
+    with patch("unidep._conda_lock._run_conda_lock") as run, expected:
+        lock = _conda_lock_global(
+            depth=1,
+            directory=tmp_path,
+            files=index_projects,
+            platforms=["linux-64"],
+            verbose=False,
+            check_input_hash=False,
+            ignore_pins=[],
+            skip_dependencies=[],
+            overwrite_pins=[],
+            extra_flags=[],
+            lockfile="conda-lock.yml",
+        )
+
+    if not token_is_set:
+        run.assert_not_called()
+        assert not (tmp_path / "tmp.environment.yaml").exists()
+        return
+
+    assert lock == tmp_path / "conda-lock.yml"
+    run.assert_called_once()
+    environment, destination = run.call_args.args
+    assert destination == lock
+    assert yaml.safe_load(environment.read_text())["pip-repositories"] == [
+        PRIVATE_INDEX,
+        PUBLIC_INDEX,
+    ]
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["skip-pip", "dry-run", "install", "dry-run-local", "install-local"],
+)
+def test_install_with_unset_index_token(
+    index_projects: list[Path],
+    mode: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.delenv("UNIDEP_TEST_TOKEN", raising=False)
+    monkeypatch.delenv("CONDA_PREFIX", raising=False)
+    monkeypatch.delenv("MAMBA_ROOT_PREFIX", raising=False)
+    is_local = mode.endswith("-local")
+    if is_local:
+        (index_projects[0].parent / "setup.py").write_text(
+            "from setuptools import setup\nsetup()\n",
+        )
+    expected = (
+        pytest.raises(
+            MissingPipIndexEnvironmentVariablesError,
+            match="UNIDEP_TEST_TOKEN",
+        )
+        if mode.startswith("install")
+        else nullcontext()
+    )
+    with patch("subprocess.run") as run, expected:
+        _install_command(
+            *index_projects,
+            conda_executable=None,
+            conda_env_name=None,
+            conda_env_prefix=None,
+            conda_lock_file=None,
+            dry_run=mode.startswith("dry-run"),
+            editable=False,
+            skip_conda=True,
+            skip_local=not is_local,
+            skip_pip=mode == "skip-pip" or is_local,
+        )
+
+    run.assert_not_called()
+    captured = capsys.readouterr()
+    if mode.startswith("dry-run"):
+        assert (
+            "Dry run: Unresolved environment variable(s) UNIDEP_TEST_TOKEN"
+            in captured.err
+        )
+        assert (
+            "Installing project" if is_local else "Installing pip dependencies"
+        ) in captured.out
+        assert "--index-url https://***@private.example/simple/" in captured.out
+    elif mode == "skip-pip":
+        assert "Installing pip dependencies" not in captured.out
+        assert not captured.err
+
+
+def test_installer_gets_expanded_deduplicated_indices_without_logging_secrets(
+    index_projects: list[Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("UNIDEP_TEST_TOKEN", "example-secret")
+    monkeypatch.delenv("CONDA_PREFIX", raising=False)
+    monkeypatch.delenv("MAMBA_ROOT_PREFIX", raising=False)
+    with patch("subprocess.run") as run:
+        _install_command(
+            *index_projects,
+            conda_executable=None,
+            conda_env_name=None,
+            conda_env_prefix=None,
+            conda_lock_file=None,
+            dry_run=False,
+            editable=False,
+            skip_conda=True,
+        )
+
+    run.assert_called_once_with(
+        [
+            sys.executable,
+            "-m",
+            "pip",
+            "install",
+            "--index-url",
+            "https://user:example-secret@private.example/simple/",
+            "--extra-index-url",
+            PUBLIC_INDEX,
+            "private-package",
+            "public-package",
+        ],
+        check=True,
+    )
+    out = capsys.readouterr().out
+    assert "example-secret" not in out
+    assert "--index-url https://***@private.example/simple/" in out
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("phase", ["dependencies", "local"])
+def test_installer_uses_index_template_in_logs_and_exceptions(
+    dry_run: bool,  # noqa: FBT001
+    phase: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    expanded_value = "synthetic-path-secret"
+    template = "https://dl.cloudsmith.io/${UNIDEP_TEST_TOKEN}/org/repo/python/simple/"
+    literal_url = (
+        "https://user:literal-pass@private.example/simple/?token=literal-token"
+    )
+    monkeypatch.setenv("UNIDEP_TEST_TOKEN", expanded_value)
+    monkeypatch.delenv("CONDA_PREFIX", raising=False)
+    monkeypatch.delenv("MAMBA_ROOT_PREFIX", raising=False)
+    req = tmp_path / "requirements.yaml"
+    req.write_text(
+        f"pip_indices:\n  - {template}\n  - {literal_url}\ndependencies:\n  - pip: example\n",
+    )
+    if phase == "local":
+        (tmp_path / "setup.py").write_text("from setuptools import setup\nsetup()\n")
+
+    def fail(command: list[str], *, check: bool) -> NoReturn:
+        assert check
+        raise subprocess.CalledProcessError(1, command)
+
+    expected = (
+        nullcontext() if dry_run else pytest.raises(subprocess.CalledProcessError)
+    )
+    with patch("subprocess.run", side_effect=fail) as run, expected as failure:
+        _install_command(
+            req,
+            conda_executable=None,
+            conda_env_name=None,
+            conda_env_prefix=None,
+            conda_lock_file=None,
+            dry_run=dry_run,
+            editable=False,
+            skip_conda=True,
+            skip_local=phase == "dependencies",
+            skip_pip=phase == "local",
+        )
+
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    if dry_run:
+        run.assert_not_called()
+    else:
+        run.assert_called_once()
+        invoked = run.call_args.args[0]
+        assert template.replace("${UNIDEP_TEST_TOKEN}", expanded_value) in invoked
+        assert literal_url in invoked
+        assert failure is not None
+        assert template in failure.value.cmd
+        output += str(failure.value)
+    assert template in captured.out
+    assert "https://***@private.example/simple/?token=***" in captured.out
+    assert expanded_value not in output
+    assert "literal-pass" not in output
+    assert "literal-token" not in output

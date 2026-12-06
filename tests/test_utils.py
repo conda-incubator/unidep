@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-import sys
+import importlib.metadata
 from pathlib import Path
+from typing import get_args
 from unittest.mock import patch
 
 import pytest
+from packaging.requirements import Requirement
 
 from unidep.platform_definitions import Platform, Selector, Spec
 from unidep.utils import (
@@ -16,16 +18,13 @@ from unidep.utils import (
     collect_selector_platforms,
     escape_unicode,
     extract_matching_platforms,
+    format_pip_requirement,
+    get_package_version,
     identify_current_platform,
     parse_package_str,
     resolve_platforms,
     split_path_and_extras,
 )
-
-if sys.version_info >= (3, 8):
-    from typing import get_args
-else:  # pragma: no cover
-    from typing_extensions import get_args
 
 
 def test_escape_unicode() -> None:
@@ -59,68 +58,115 @@ def test_build_pep508_environment_marker() -> None:
     )
 
 
+def test_spec_rendering_helpers() -> None:
+    spec = Spec(
+        name="numpy",
+        which="conda",
+        pin="=1.26,>=1.20",
+        identifier="abc",
+        selector="linux64",
+    )
+    assert spec.pprint() == "numpy =1.26,>=1.20 # [linux64]"
+    assert spec.name_with_pin() == "numpy =1.26,>=1.20"
+    assert spec.name_with_pin(is_pip=True) == "numpy ==1.26,>=1.20"
+
+
 def test_detect_platform() -> None:
-    with patch("platform.system", return_value="Linux"), patch(
-        "platform.machine",
-        return_value="x86_64",
+    with (
+        patch("platform.system", return_value="Linux"),
+        patch(
+            "platform.machine",
+            return_value="x86_64",
+        ),
     ):
         assert identify_current_platform() == "linux-64"
 
-    with patch("platform.system", return_value="Linux"), patch(
-        "platform.machine",
-        return_value="aarch64",
+    with (
+        patch("platform.system", return_value="Linux"),
+        patch(
+            "platform.machine",
+            return_value="aarch64",
+        ),
     ):
         assert identify_current_platform() == "linux-aarch64"
 
-    with patch("platform.system", return_value="Darwin"), patch(
-        "platform.machine",
-        return_value="x86_64",
+    with (
+        patch("platform.system", return_value="Darwin"),
+        patch(
+            "platform.machine",
+            return_value="x86_64",
+        ),
     ):
         assert identify_current_platform() == "osx-64"
 
-    with patch("platform.system", return_value="Darwin"), patch(
-        "platform.machine",
-        return_value="arm64",
+    with (
+        patch("platform.system", return_value="Darwin"),
+        patch(
+            "platform.machine",
+            return_value="arm64",
+        ),
     ):
         assert identify_current_platform() == "osx-arm64"
 
-    with patch("platform.system", return_value="Windows"), patch(
-        "platform.machine",
-        return_value="AMD64",
+    with (
+        patch("platform.system", return_value="Windows"),
+        patch(
+            "platform.machine",
+            return_value="AMD64",
+        ),
     ):
         assert identify_current_platform() == "win-64"
 
-    with patch("platform.system", return_value="Linux"), patch(
-        "platform.machine",
-        return_value="unknown",
-    ), pytest.raises(UnsupportedPlatformError, match="Unsupported Linux architecture"):
-        identify_current_platform()
-
-    with patch("platform.system", return_value="Darwin"), patch(
-        "platform.machine",
-        return_value="unknown",
-    ), pytest.raises(UnsupportedPlatformError, match="Unsupported macOS architecture"):
-        identify_current_platform()
-
-    with patch("platform.system", return_value="Windows"), patch(
-        "platform.machine",
-        return_value="unknown",
-    ), pytest.raises(
-        UnsupportedPlatformError,
-        match="Unsupported Windows architecture",
+    with (
+        patch("platform.system", return_value="Linux"),
+        patch(
+            "platform.machine",
+            return_value="unknown",
+        ),
+        pytest.raises(UnsupportedPlatformError, match="Unsupported Linux architecture"),
     ):
         identify_current_platform()
 
-    with patch("platform.system", return_value="Linux"), patch(
-        "platform.machine",
-        return_value="ppc64le",
+    with (
+        patch("platform.system", return_value="Darwin"),
+        patch(
+            "platform.machine",
+            return_value="unknown",
+        ),
+        pytest.raises(UnsupportedPlatformError, match="Unsupported macOS architecture"),
+    ):
+        identify_current_platform()
+
+    with (
+        patch("platform.system", return_value="Windows"),
+        patch(
+            "platform.machine",
+            return_value="unknown",
+        ),
+        pytest.raises(
+            UnsupportedPlatformError,
+            match="Unsupported Windows architecture",
+        ),
+    ):
+        identify_current_platform()
+
+    with (
+        patch("platform.system", return_value="Linux"),
+        patch(
+            "platform.machine",
+            return_value="ppc64le",
+        ),
     ):
         assert identify_current_platform() == "linux-ppc64le"
 
-    with patch("platform.system", return_value="Unknown"), patch(
-        "platform.machine",
-        return_value="x86_64",
-    ), pytest.raises(UnsupportedPlatformError, match="Unsupported operating system"):
+    with (
+        patch("platform.system", return_value="Unknown"),
+        patch(
+            "platform.machine",
+            return_value="x86_64",
+        ),
+        pytest.raises(UnsupportedPlatformError, match="Unsupported operating system"),
+    ):
         identify_current_platform()
 
 
@@ -220,6 +266,20 @@ def test_parse_package_str() -> None:
     # Test with invalid input
     with pytest.raises(ValueError, match="Invalid package string"):
         parse_package_str(">=1.20.0 numpy")
+
+
+def test_path_with_extras_eq_handles_non_matching_object() -> None:
+    path_with_extras = PathWithExtras(Path("requirements.yaml"), ["dev"])
+    assert path_with_extras.__eq__(object()) is NotImplemented
+
+
+def test_get_package_version_missing_package(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        importlib.metadata,
+        "version",
+        lambda _name: (_ for _ in ()).throw(importlib.metadata.PackageNotFoundError),
+    )
+    assert get_package_version("definitely-not-installed") is None
 
 
 def test_parse_package_str_with_selector() -> None:
@@ -411,3 +471,22 @@ def test_split_path_and_extras() -> None:
     assert path == Path("any/path]something]")
     assert extras == []
     assert PathWithExtras(path, extras).path_with_extras == Path(s)
+
+
+def test_path_with_extras_hash_uses_unique_extras() -> None:
+    first = PathWithExtras(Path("requirements.yaml"), ["dev", "docs"])
+    second = PathWithExtras(first.path, ["docs", "dev", "dev"])
+    assert first == second
+    assert {first, second} == {first}
+
+
+@pytest.mark.parametrize("separator", ["@", " @", "@ ", " @ "])
+def test_format_marked_direct_url_preserves_required_whitespace(separator: str) -> None:
+    url = "https://example.org/demo.whl;download=1"
+    formatted = format_pip_requirement(
+        f'demo[dev]{separator}{url}\t; python_version < "3.11"',
+    )
+    requirement = Requirement(formatted)
+    assert requirement.url == url
+    assert requirement.marker is not None
+    assert str(requirement.marker) == 'python_version < "3.11"'

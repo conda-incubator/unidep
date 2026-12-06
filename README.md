@@ -1,13 +1,13 @@
-# 🚀 UniDep - Unified Conda and Pip Dependency Management 🚀
-
-![UniDep logo](https://media.githubusercontent.com/media/basnijholt/nijho.lt/main/content/project/unidep/featured.png)
+# UniDep - Unified Conda and Pip Dependency Management
 
 [![PyPI](https://img.shields.io/pypi/v/unidep.svg)](https://pypi.python.org/pypi/unidep)
-[![Build Status](https://github.com/basnijholt/unidep/actions/workflows/pytest.yml/badge.svg)](https://github.com/basnijholt/unidep/actions/workflows/pytest.yml)
-[![CodeCov](https://codecov.io/gh/basnijholt/unidep/branch/main/graph/badge.svg)](https://codecov.io/gh/basnijholt/unidep)
-[![GitHub Repo stars](https://img.shields.io/github/stars/basnijholt/unidep)](https://github.com/basnijholt/unidep)
+[![Build Status](https://github.com/conda-incubator/unidep/actions/workflows/pytest.yml/badge.svg)](https://github.com/conda-incubator/unidep/actions/workflows/pytest.yml)
+[![CodeCov](https://codecov.io/gh/conda-incubator/unidep/branch/main/graph/badge.svg)](https://codecov.io/gh/conda-incubator/unidep)
+[![GitHub Repo stars](https://img.shields.io/github/stars/conda-incubator/unidep)](https://github.com/conda-incubator/unidep)
 [![Documentation](https://readthedocs.org/projects/unidep/badge/?version=latest)](https://unidep.readthedocs.io/)
 [![Python Bytes](https://img.shields.io/badge/Python_Bytes-366-D7F9FF?logo=applepodcasts&labelColor=blue)](https://www.youtube.com/live/PRaTs3PnJvI?si=UrVozo81Pj8WcyXh&t=489)
+
+<img src="https://raw.githubusercontent.com/conda-incubator/unidep/refs/heads/main/docs/source/logo.svg" alt="UniDep logo" align="right" width="240" />
 
 > UniDep streamlines Python project dependency management by unifying Conda and Pip packages in a single system.
 > [Learn when to use UniDep](#q-when-to-use-unidep) in our [FAQ](#-faq).
@@ -24,7 +24,7 @@ This often leads to confusion and inefficiency, as developers juggle between mul
 - **🔧 `pip-compile` Integration**: Generate fully pinned `requirements.txt` files from `requirements.yaml` or `pyproject.toml` files using `pip-compile`.
 - **🔒 Integration with `conda-lock`**: Generate fully pinned `conda-lock.yml` files from (multiple) `requirements.yaml` or `pyproject.toml` file(s), leveraging `conda-lock`.
 - **🥧 Pixi Support**: Generate `pixi.toml` files from your dependency files, enabling Pixi-based workflows while keeping UniDep as the single source of truth.
-- **🤓 Nerd stats**: written in Python, >99% test coverage, fully-typed, all Ruff's rules enabled, easily extensible, and minimal dependencies
+- **🤓 Nerd stats**: written in Python, 100% test coverage, fully-typed, all Ruff's rules enabled, easily extensible, and minimal dependencies
 
 `unidep` is designed to make dependency management in Python projects as simple and efficient as possible.
 Try it now and streamline your development process!
@@ -53,6 +53,10 @@ Try it now and streamline your development process!
     - [Supported Selectors](#supported-selectors)
     - [Usage](#usage)
     - [Implementation](#implementation)
+  - [Custom Pip Index URLs](#custom-pip-index-urls)
+    - [How It Works](#how-it-works-1)
+    - [Example Usage](#example-usage)
+    - [Generated Output](#generated-output)
   - [`[project.dependencies]` in `pyproject.toml` handling](#projectdependencies-in-pyprojecttoml-handling)
 - [:jigsaw: Build System Integration](#jigsaw-build-system-integration)
   - [Local Dependencies in Monorepos](#local-dependencies-in-monorepos)
@@ -77,6 +81,7 @@ Try it now and streamline your development process!
   - [`unidep pip-compile`](#unidep-pip-compile)
   - [`unidep pip`](#unidep-pip)
   - [`unidep conda`](#unidep-conda)
+  - [`unidep doctor`](#unidep-doctor)
 - [❓ FAQ](#-faq)
   - [**Q: When to use UniDep?**](#q-when-to-use-unidep)
   - [**Q: Just show me a full example!**](#q-just-show-me-a-full-example)
@@ -103,7 +108,7 @@ Try it now and streamline your development process!
 To get started quickly with UniDep, run the following command. This will download and install [micromamba](https://mamba.readthedocs.io/en/latest/installation/micromamba-installation.html) (recommended for fast Conda environment management), [uv](https://docs.astral.sh/uv/getting-started/installation/) (recommended for faster pip installations), and then install UniDep:
 
 ```bash
-"${SHELL}" <(curl -LsSf raw.githubusercontent.com/basnijholt/unidep/main/bootstrap.sh)
+"${SHELL}" <(curl -LsSf raw.githubusercontent.com/conda-incubator/unidep/main/bootstrap.sh)
 ```
 
 > [!NOTE]
@@ -118,13 +123,13 @@ To get started quickly with UniDep, run the following command. This will downloa
 <!-- CODE:BASH:START -->
 <!-- HASH=$(git log -n 1 --pretty=format:"%H" -- bootstrap.sh) -->
 <!-- echo '```bash' -->
-<!-- echo '"${SHELL}"' '<(curl -LsSf raw.githubusercontent.com/basnijholt/unidep/'"$HASH"'/bootstrap.sh)' -->
+<!-- echo '"${SHELL}"' '<(curl -LsSf raw.githubusercontent.com/conda-incubator/unidep/'"$HASH"'/bootstrap.sh)' -->
 <!-- echo '```' -->
 <!-- CODE:END -->
 <!-- OUTPUT:START -->
 <!-- ⚠️ This content is auto-generated by `markdown-code-runner`. -->
 ```bash
-"${SHELL}" <(curl -LsSf raw.githubusercontent.com/basnijholt/unidep/939246571b65004391c425eb6df713303663054a/bootstrap.sh)
+"${SHELL}" <(curl -LsSf raw.githubusercontent.com/conda-incubator/unidep/8a4fa7f70063481164f3e630fd752a65cc7aaacb/bootstrap.sh)
 ```
 
 <!-- OUTPUT:END -->
@@ -165,7 +170,10 @@ Both files contain the following keys:
 - **local_dependencies** (Optional): List of paths to other `requirements.yaml` or `pyproject.toml` files to include.
 - **optional_dependencies** (Optional): Dictionary with lists of optional dependencies.
 - **platforms** (Optional): List of platforms that are supported (used in `conda-lock`).
-- **pixi** (Optional): Structured overlay merged into the generated `pixi.toml` when using `unidep pixi`.
+- **pip_indices** (Optional): List of custom pip index URLs for private or alternative package repositories.
+- **requires_unidep** (Optional): Version specifier for the `unidep` version required to parse the file.
+
+You can use hyphens (`-`) instead of underscores (`_`) in top-level keys (e.g., `optional-dependencies`), and unknown top-level keys raise an error.
 
 Whether you use a `requirements.yaml` or `pyproject.toml` file, the same information can be specified in either.
 Choose the format that works best for your project.
@@ -178,6 +186,7 @@ Example of a `requirements.yaml` file:
 
 ```yaml
 name: example_environment
+requires_unidep: ">=3.4.1"  # (Optional) require this unidep version or newer
 channels:
   - conda-forge
 dependencies:
@@ -200,12 +209,10 @@ optional_dependencies:
 platforms:  # (Optional) specify platforms that are supported (used in conda-lock)
   - linux-64
   - osx-arm64
-pixi:
-  tasks:
-    test: pytest -q
-  pypi-options:
-    dependency-overrides:
-      requests: ">=2.32"
+pip_indices:  # (Optional) pip index URLs for private packages
+  - https://pypi.org/simple/  # Use PyPI as the primary index
+  - https://private.example.com/simple/  # Private index
+  - https://${PIP_USER}:${PIP_PASSWORD}@private.example.com/simple/  # Authenticated index with env vars
 ```
 
 > [!IMPORTANT]
@@ -220,6 +227,7 @@ pixi:
 
 ```toml
 [tool.unidep]
+requires_unidep = ">=3.4.1"  # (Optional) require this unidep version or newer
 channels = ["conda-forge"]
 dependencies = [
     "numpy",                                         # same name on conda and pip
@@ -241,12 +249,11 @@ platforms = [ # (Optional) specify platforms that are supported (used in conda-l
     "linux-64",
     "osx-arm64"
 ]
-
-[tool.unidep.pixi.tasks]
-test = "pytest -q"
-
-[tool.unidep.pixi.pypi-options.dependency-overrides]
-requests = ">=2.32"
+pip_indices = [ # (Optional) pip index URLs for private packages
+    "https://pypi.org/simple/",  # Use PyPI as the primary index
+    "https://private.example.com/simple/",  # Private index
+    "https://${PIP_USER}:${PIP_PASSWORD}@private.example.com/simple/"  # Authenticated index with env vars
+]
 ```
 
 This data structure is *identical* to the `requirements.yaml` format, with the exception of the `name` field and the [platform selectors](#platform-selectors).
@@ -268,20 +275,25 @@ See [Build System Integration](#jigsaw-build-system-integration) for more inform
 - Use `local_dependencies:` to include other `requirements.yaml` or `pyproject.toml` files and merge them into one. Also allows projects that are not managed by `unidep` to be included, but be aware that this skips their dependencies! Can specify PyPI alternatives for monorepo setups (see [PyPI Alternatives for Local Dependencies](#pypi-alternatives-for-local-dependencies)).
 - Use `optional_dependencies:` to specify optional dependencies. Can be installed like `unidep install ".[test]"` or `pip install ".[test]"`.
 - Use `platforms:` to specify the platforms that are supported. If omitted, all platforms are assumed to be supported.
+- Use `pip_indices:` to specify pip index URLs for installing packages from private or alternative package repositories (see [Custom Pip Index URLs](#custom-pip-index-urls) below).
+- Use `requires_unidep:` to fail early when a file needs a newer `unidep` parser.
 
 > *We use the YAML notation here, but the same information can be specified in `pyproject.toml` as well.*
 
 ### Supported Version Pinnings
 
-UniDep supports a range of version pinning operators (the same as Conda):
+UniDep has two relevant pinning layers:
 
-- **Standard Version Constraints**: Specify exact versions or ranges with standard operators like `=`, `>`, `<`, `>=`, `<=`.
-  - Example: `=1.0.0`, `>1.0.0, <2.0.0`.
+- **Dict-based conflict helper (`unidep._conflicts.resolve_conflicts`)**: combines repeated pinnings with the Conda-compatible subset of operators: `=`, `>`, `<`, `>=`, `<=`, `!=`.
+- **CLI-facing pip renderers**: additionally preserve safe pip-only PEP 440 forms such as `==` and `~=` when those constraints can be kept explicitly without ambiguity.
 
-- **Version Exclusions**: Exclude specific versions using `!=`.
-  - Example: `!=1.5.0`.
+Examples:
 
-- **Redundant Pinning Resolution**: Automatically resolves redundant version specifications.
+- Conda-compatible merge: `>1.0.0, <2.0.0`
+- Exact pip pin: `==0.25.2.1`
+- Compatible release pin: `~=1.0`
+
+- **Redundant Pinning Resolution**: Automatically resolves redundant compatible constraints when possible.
   - Example: `>1.0.0, >0.5.0` simplifies to `>1.0.0`.
 
 - **Contradictory Version Detection**: Errors are raised for contradictory pinnings to maintain dependency integrity. See the [Conflict Resolution](#conflict-resolution) section for more information.
@@ -308,11 +320,19 @@ UniDep supports a range of version pinning operators (the same as Conda):
 
 #### How It Works
 
-- **Version Pinning Priority**: `unidep` gives priority to version-pinned packages when the same package is specified multiple times. For instance, if both `foo` and `foo <1` are listed, `foo <1` is selected due to its specific version pin.
+- **Within-source pinning priority**: `unidep` combines repeated entries within the same source (`conda` or `pip`) and gives priority to version-pinned packages. For instance, if both `foo` and `foo <1` are listed for the same source, `foo <1` is selected due to its specific version pin.
+
+- **Entry-based rendering**: CLI-facing outputs now work from `parse_requirements(...).dependency_entries`, preserving each original declaration long enough for the shared selector to choose the final Conda-like or pip-only result.
+
+- **Lower-level metadata helper**: `unidep._conflicts.resolve_conflicts()` still exists for the older dict-based requirements model (`ParsedRequirements.requirements`), but it is no longer the main renderer handoff.
+
+- **Conda-like paired-entry selection**: For explicit dependency entries that provide both `conda:` and `pip:` alternatives, Conda-like outputs use deterministic source selection rules: Pip extras win, otherwise a single pinned side wins, and ties prefer Conda.
+
+- **Pip-only output selection**: Pip-only exports (`unidep pip`, setuptools integration, `get_python_dependencies`) keep the Pip dependency when it exists, even if Conda would win for a Conda-like output.
 
 - **Platform-Specific Version Pinning**: `unidep` resolves platform-specific dependency conflicts by preferring the version with the narrowest platform scope. For instance, given `foo <3 # [linux64]` and `foo >1`, it installs `foo >1,<3` exclusively on Linux-64 and `foo >1` on all other platforms.
 
-- **Intractable Conflicts**: When conflicts are irreconcilable (e.g., `foo >1` vs. `foo <1`), `unidep` raises an exception.
+- **Intractable Conflicts**: When conflicts are irreconcilable within a source (e.g., `foo >1` vs. `foo <1`), `unidep` raises an exception.
 
 ### Platform Selectors
 
@@ -372,6 +392,68 @@ Note that the `package-name:unix` syntax can also be used in the `requirements.y
 
 `unidep` parses these selectors and filters dependencies according to the platform where it's being installed.
 It is also used for creating environment and lock files that are portable across different platforms, ensuring that each environment has the appropriate dependencies installed.
+
+### Custom Pip Index URLs
+
+The `pip_indices` field allows you to specify pip index URLs for installing packages from private or alternative package repositories. It may be given as a single string or a list of strings. This is particularly useful for:
+
+- **Private packages**: Access internal packages hosted on private PyPI servers
+- **Alternative Package Repositories**: Use mirrors or alternative package sources
+- **Authenticated Repositories**: Access protected repositories using environment variables for credentials
+
+#### How It Works
+
+When `pip_indices` is specified for `unidep install` (using pip or uv):
+
+1. **First index replaces the default**: UniDep passes the first URL as `--index-url`. List `https://pypi.org/simple/` explicitly if you still want PyPI available.
+2. **Subsequent indices are extra**: UniDep passes each remaining URL as `--extra-index-url`.
+3. **Environment variable validation**: Variables like `${PRIVATE_REPO_TOKEN}` are validated before invoking installers. Installer command arguments receive expanded values; generated environment files preserve the `${VAR}` placeholders so secrets are not written to disk.
+4. **Automatic deduplication**: Duplicate URLs are automatically removed while preserving order
+
+`pip` considers candidates from all configured indices together, without index priority. `uv` defaults to `first-index`: it checks `--extra-index-url` entries before `--index-url` and considers candidates only from the first index that contains the package. Set `UV_INDEX_STRATEGY` if you need different behavior.
+
+When using the `uv` backend directly, prefer `pip_indices` so UniDep can pass explicit index flags. If you configure indexes only with environment variables, use uv's `UV_INDEX_URL` and `UV_EXTRA_INDEX_URL`; `PIP_INDEX_URL` and `PIP_EXTRA_INDEX_URL` are pip-oriented and may not configure uv in the way you expect.
+
+#### Example Usage
+
+```yaml
+# requirements.yaml
+pip_indices:
+  - https://pypi.org/simple/  # Use PyPI as the primary index
+  - https://test.pypi.org/simple/  # Test PyPI for pre-release packages
+  - https://token:${PRIVATE_REPO_TOKEN}@private.example.com/simple/  # Private index
+```
+
+```toml
+# pyproject.toml
+[tool.unidep]
+pip_indices = [
+    "https://pypi.org/simple/",  # Primary index; uv uses it as a fallback
+    "https://download.pytorch.org/whl/cpu",  # Extra index; uv checks it first
+]
+```
+
+#### Generated Output
+
+`unidep merge` and `unidep conda-lock` instead write `pip_indices` as `pip-repositories` in their environment YAML. This does not disable PyPI for `conda-lock`: it defaults to `allow-pypi-requests: true`, so PyPI stays enabled unless you configure `conda-lock` otherwise.
+
+```yaml
+# Generated environment.yaml
+name: myproject
+channels:
+  - conda-forge
+pip-repositories:
+  - https://pypi.org/simple/
+  - https://token:${PRIVATE_REPO_TOKEN}@private.example.com/simple/
+dependencies:
+  - python
+  - pip:
+    - private-package  # Will be installed from the private index
+```
+
+
+> [!TIP]
+> Store sensitive credentials in environment variables rather than hardcoding them in configuration files. UniDep validates `${VAR_NAME}` patterns and expands them only when invoking installers.
 
 ### `[project.dependencies]` in `pyproject.toml` handling
 
@@ -640,12 +722,12 @@ See [example](example/) for more information or check the output of `unidep -h` 
 <!-- ⚠️ This content is auto-generated by `markdown-code-runner`. -->
 ```bash
 usage: unidep [-h]
-              {merge,install,install-all,conda-lock,pixi,pip-compile,pip,conda,version} ...
+              {merge,install,install-all,conda-lock,pixi,pip-compile,pip,conda,doctor,version,docs} ...
 
 Unified Conda and Pip requirements management.
 
 positional arguments:
-  {merge,install,install-all,conda-lock,pixi,pip-compile,pip,conda,version}
+  {merge,install,install-all,conda-lock,pixi,pip-compile,pip,conda,doctor,version,docs}
                         Subcommands
     merge               Combine multiple (or a single) `requirements.yaml` or
                         `pyproject.toml` files into a single Conda installable
@@ -682,7 +764,9 @@ positional arguments:
                         only.
     conda               Get the conda requirements for the current platform
                         only.
+    doctor              Diagnose common Python and Conda environment issues.
     version             Print version information of unidep.
+    docs                Print the full README.md documentation.
 
 options:
   -h, --help            show this help message and exit
@@ -693,6 +777,8 @@ options:
 ### `unidep merge`
 
 Use `unidep merge` to scan directories for `requirements.yaml` file(s) and combine them into an `environment.yaml` file.
+Optional dependency groups can be included with `--optional-dependencies docs test`
+or `--all-optional-dependencies`.
 See `unidep merge -h` for more information:
 
 <!-- CODE:BASH:START -->
@@ -704,8 +790,10 @@ See `unidep merge -h` for more information:
 <!-- ⚠️ This content is auto-generated by `markdown-code-runner`. -->
 ```bash
 usage: unidep merge [-h] [-o OUTPUT] [-n NAME] [--stdout]
-                    [--selector {sel,comment}] [-d DIRECTORY] [--depth DEPTH]
-                    [-v]
+                    [--selector {sel,comment}]
+                    [--optional-dependencies GROUP [GROUP ...] |
+                    --all-optional-dependencies] [-d DIRECTORY]
+                    [--depth DEPTH] [-v]
                     [-p {linux-64,linux-aarch64,linux-ppc64le,osx-64,osx-arm64,win-64}]
                     [--skip-dependency SKIP_DEPENDENCY]
                     [--ignore-pin IGNORE_PIN] [--overwrite-pin OVERWRITE_PIN]
@@ -728,6 +816,12 @@ options:
                         `sel` then `- numpy # [linux]` becomes `sel(linux):
                         numpy`, if `comment` then it remains `- numpy #
                         [linux]`, by default `sel`
+  --optional-dependencies GROUP [GROUP ...]
+                        Include the named optional dependency group(s) from
+                        the discovered requirements files.
+  --all-optional-dependencies
+                        Include all optional dependency groups from the
+                        discovered requirements files.
   -d, --directory DIRECTORY
                         Base directory to scan for `requirements.yaml` or
                         `pyproject.toml` file(s), by default `.`
@@ -1062,17 +1156,6 @@ pixi run <cmd>
   [pypi-dependencies]
   my_pkg = { path = "./relative/path", editable = true }
   ```
-- Matching Pixi dependency overrides for editable local Python deps, so
-  transitive source references resolve to the same local project in Pixi/uv:
-  ```toml
-  [pypi-options.dependency-overrides.my-pkg]
-  path = "./relative/path"
-  editable = true
-  ```
-- Optional structured Pixi overlays from `pixi:` / `[tool.unidep.pixi]`,
-  merged into the generated manifest after translation. Nested tables merge
-  recursively; scalar and list values replace generated values. Explicit
-  `project_name`, `channels`, and `platforms` still win over `pixi.workspace`.
 
 In monorepo mode (multiple input files), UniDep builds feature sections per discovered project and composes environments from those features.
 
@@ -1083,7 +1166,7 @@ When the same package appears from both conda and pip, UniDep applies determinis
 1. If pip has extras (`foo[bar]`), pip wins.
 2. If only one side is pinned, pinned wins.
 3. On ties (both pinned or both unpinned), conda wins.
-4. For **universal conda vs target-specific pip** where both are pinned, target-specific pip intent is preserved on that target; the demoted universal entry is restored to other platforms as explicit target deps.
+4. When both sides are pinned and one declaration is narrower in platform scope, the narrower target-specific intent wins on that target. Other platforms continue through the same shared selection rules independently.
 
 Version pins from repeated entries are merged when possible (for example `>=1.7,<2` + `<1.16` → `>=1.7,<1.16`).
 
@@ -1311,12 +1394,9 @@ usage: unidep pip [-h] [-f FILE] [-v]
                   [--separator SEPARATOR]
 
 Get the pip requirements for the current platform only. Example usage: `unidep
-pip --file folder1 --file folder2/requirements.yaml --separator ' ' --platform
-linux-64` to extract all the pip dependencies specific to the linux-64
-platform. Note that the `--file` argument can be used multiple times to
-specify multiple `requirements.yaml` or `pyproject.toml` files and that --file
-can also be a folder that contains a `requirements.yaml` or `pyproject.toml`
-file.
+pip --file folder1 --separator ' ' --platform linux-64` to extract pip
+dependencies specific to the linux-64 platform. `--file` can be a file or a
+folder that contains a `requirements.yaml` or `pyproject.toml` file.
 
 options:
   -h, --help            show this help message and exit
@@ -1372,12 +1452,10 @@ usage: unidep conda [-h] [-f FILE] [-v]
                     [--separator SEPARATOR]
 
 Get the conda requirements for the current platform only. Example usage:
-`unidep conda --file folder1 --file folder2/requirements.yaml --separator ' '
---platform linux-64` to extract all the conda dependencies specific to the
-linux-64 platform. Note that the `--file` argument can be used multiple times
-to specify multiple `requirements.yaml` or `pyproject.toml` files and that
---file can also be a folder that contains a `requirements.yaml` or
-`pyproject.toml` file.
+`unidep conda --file folder1 --separator ' ' --platform linux-64` to extract
+conda dependencies specific to the linux-64 platform. `--file` can be a file
+or a folder that contains a `requirements.yaml` or `pyproject.toml` file.
+Repeat `--file` for multiple files or `--platform` for multiple platforms.
 
 options:
   -h, --help            show this help message and exit
@@ -1413,6 +1491,37 @@ options:
 
 <!-- OUTPUT:END -->
 
+### `unidep doctor`
+
+Use `unidep doctor` to run read-only diagnostics for common Python and Conda environment issues and project-local dependency issues.
+It checks shell startup files, stale Conda/Mamba install roots, active environment variables, interpreter/environment mismatches, Homebrew Python inside Conda environments, PATH shadowing for environment tools with version context, and local dependencies that appear to be uninitialized Git submodules.
+See `unidep doctor -h` for more information:
+
+<!-- CODE:BASH:START -->
+<!-- echo '```bash' -->
+<!-- unidep doctor -h -->
+<!-- echo '```' -->
+<!-- CODE:END -->
+<!-- OUTPUT:START -->
+<!-- ⚠️ This content is auto-generated by `markdown-code-runner`. -->
+```bash
+usage: unidep doctor [-h] [--json] [--strict]
+
+Run read-only diagnostics for common Python and Conda environment issues,
+including stacked environments, shell startup conflicts such as stale
+Conda/Mamba install roots, interpreter/environment mismatches, Homebrew Python
+inside Conda environments, and PATH shadowing for environment tools with
+version context. Also check project local dependencies for uninitialized Git
+submodules.
+
+options:
+  -h, --help  show this help message and exit
+  --json      Print machine-readable JSON instead of terminal-formatted text.
+  --strict    Exit with status 1 when warnings are found.
+```
+
+<!-- OUTPUT:END -->
+
 ## ❓ FAQ
 
 Here is a list of questions we have either been asked by users or potential pitfalls we hope to help users avoid:
@@ -1444,7 +1553,7 @@ In summary, use UniDep if you:
 
 ### **Q: Just show me a full example!**
 
-**A:** Check out the [`example` folder](https://github.com/basnijholt/unidep/tree/main/example).
+**A:** Check out the [`example` folder](https://github.com/conda-incubator/unidep/tree/main/example).
 
 ### **Q: Uses of UniDep in the wild?**
 
@@ -1543,7 +1652,7 @@ This feature is not available in the standalone `conda-lock` tool.
 A key difference is that `hatch-conda` keeps Conda and Pip dependencies separate, choosing to install packages with either Conda *or* Pip.
 This results in Conda being a hard requirement, for example, if `numba` is specified for Conda, it cannot be installed with Pip despite its availability on PyPI.
 
-In contrast, [UniDep](https://github.com/basnijholt/unidep/) does not require Conda.
+In contrast, [UniDep](https://github.com/conda-incubator/unidep/) does not require Conda.
 Without Conda, it can still install any dependency that is available on PyPI (e.g., `numba` is both Conda and Pip installable).
 However, without Conda, UniDep will not install dependencies exclusive to Conda.
 These Conda-specific dependencies can often be installed through alternative package managers like `apt`, `brew`, `yum`, or by building them from source.
@@ -1584,9 +1693,9 @@ You might get an error like this when using a `pip` version older than `22.0`:
 ```bash
 $ pip install /path/to/your/project/using/unidep
   ...
-  File "/usr/lib/python3.8/pathlib.py", line 1222, in open
+  File "/usr/lib/python3.9/pathlib.py", line 1222, in open
     return io.open(self, mode, buffering, encoding, errors, newline,
-  File "/usr/lib/python3.8/pathlib.py", line 1078, in _opener
+  File "/usr/lib/python3.9/pathlib.py", line 1078, in _opener
     return self._accessor.open(self, flags, mode)
 FileNotFoundError: [Errno 2] No such file or directory: '/tmp/common-requirements.yaml'
 ```
@@ -1601,7 +1710,7 @@ pip install --upgrade pip
 
 - **Conda-Focused**: Best suited for Conda environments. However, note that having `conda` is not a requirement to install packages that use UniDep.
 - **Setuptools and Hatchling only**: Currently only works with setuptools and Hatchling, not flit, poetry, or other build systems. Open an issue if you'd like to see support for other build systems.
-- No [logic operators in platform selectors](https://github.com/basnijholt/unidep/issues/5) and [no Python selectors](https://github.com/basnijholt/unidep/issues/7).
+- No [logic operators in platform selectors](https://github.com/conda-incubator/unidep/issues/5) and [no Python selectors](https://github.com/conda-incubator/unidep/issues/7).
 
 * * *
 

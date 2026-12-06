@@ -6,12 +6,13 @@ import shutil
 import textwrap
 from typing import TYPE_CHECKING
 
-from unidep._setuptools_integration import get_python_dependencies
+import pytest
+
+from unidep._conflicts import VersionConflictError
+from unidep._setuptools_integration import _deps, get_python_dependencies
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    import pytest
 
 
 def test_build_with_pypi_alternatives(
@@ -95,7 +96,7 @@ def test_build_with_pypi_alternatives(
 
     assert "numpy" in deps.dependencies
     # Should use PyPI alternative since local path doesn't exist
-    assert "company-local-dep==1.0.0" in deps.dependencies
+    assert "company-local-dep ==1.0.0" in deps.dependencies
     assert not any("file://" in dep for dep in deps.dependencies)
 
 
@@ -194,6 +195,56 @@ def test_setuptools_with_skip_local_deps_env_var(
     assert not any("file://" in dep for dep in deps.dependencies)
 
 
+def test_skip_local_deps_env_var_emits_pypi_fallback_for_wheel_metadata(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Build hooks should emit PyPI fallback names, not local refs."""
+    project = tmp_path / "main_pkg"
+    project.mkdir()
+    core = tmp_path / "core_pkg"
+    core.mkdir()
+    (core / "pyproject.toml").write_text(
+        textwrap.dedent(
+            """\
+            [project]
+            name = "core-pkg"
+            version = "0.1.0"
+
+            [tool.unidep]
+            dependencies = [
+                { pip = "core-helper" },
+            ]
+            """,
+        ),
+    )
+    (project / "pyproject.toml").write_text(
+        textwrap.dedent(
+            """\
+            [project]
+            name = "main-pkg"
+            version = "0.1.0"
+            dynamic = ["dependencies"]
+
+            [tool.unidep]
+            local_dependencies = [
+                { local = "../core_pkg", pypi = "core-pkg>=1.0" },
+            ]
+            """,
+        ),
+    )
+
+    monkeypatch.setenv("UNIDEP_SKIP_LOCAL_DEPS", "1")
+    metadata = "\n".join(
+        f"Requires-Dist: {dependency}"
+        for dependency in _deps(project / "pyproject.toml").dependencies
+    )
+
+    assert "Requires-Dist: core-pkg >=1.0" in metadata
+    assert "core-helper" not in metadata
+    assert "file://" not in metadata
+
+
 def test_use_skip_entries_are_ignored(tmp_path: Path) -> None:
     """Entries marked `use: skip` should never contribute dependencies."""
     project = tmp_path / "project"
@@ -257,3 +308,16 @@ def test_use_pypi_entries_not_readded(tmp_path: Path) -> None:
         dep.replace(" ", "") == "company-pypi-dep==2.0" for dep in deps.dependencies
     )
     assert not any("pypi-dep @ file://" in dep for dep in deps.dependencies)
+
+
+def test_pypi_fallback_is_filtered_and_reconciled(tmp_path: Path) -> None:
+    path = tmp_path / "requirements.yaml"
+    path.write_text(
+        textwrap.dedent("""\
+        dependencies: [{pip: pkg <2}]
+        local_dependencies: [{local: ./missing, pypi: pkg>=2}]
+        """),
+    )
+    with pytest.raises(VersionConflictError, match="Contradictory version pinnings"):
+        get_python_dependencies(path)
+    assert get_python_dependencies(path, skip_dependencies=["pkg"]).dependencies == []

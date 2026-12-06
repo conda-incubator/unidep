@@ -27,11 +27,7 @@ else:  # pragma: no cover
 
 if TYPE_CHECKING:
     from pathlib import Path
-
-    if sys.version_info >= (3, 8):
-        from typing import Literal
-    else:  # pragma: no cover
-        from typing_extensions import Literal
+    from typing import Literal
 
 
 def test_parse_local_dependency_item_string() -> None:
@@ -724,7 +720,7 @@ def test_wheel_file_with_pypi_alternatives(tmp_path: Path) -> None:
     )
 
     assert "numpy" in deps.dependencies
-    assert "company-dep>=1.0" in deps.dependencies
+    assert "company-dep >=1.0" in deps.dependencies
     assert not any("file://" in dep for dep in deps.dependencies)
 
     # Test 3: Wheel with UNIDEP_SKIP_LOCAL_DEPS - should use PyPI
@@ -736,7 +732,7 @@ def test_wheel_file_with_pypi_alternatives(tmp_path: Path) -> None:
     )
 
     assert "numpy" in deps.dependencies
-    assert "company-dep>=1.0" in deps.dependencies
+    assert "company-dep >=1.0" in deps.dependencies
     assert not any("file://" in dep for dep in deps.dependencies)
 
 
@@ -783,7 +779,7 @@ def test_skip_local_deps_with_pypi_alternatives(tmp_path: Path) -> None:
     # dep1 should be completely skipped (no PyPI alternative)
     assert not any("dep1" in dep for dep in deps.dependencies)
     # dep2 should use PyPI alternative
-    assert "company-dep2>=1.0" in deps.dependencies
+    assert "company-dep2 >=1.0" in deps.dependencies
     # No file:// URLs should be present
     assert not any("file://" in dep for dep in deps.dependencies)
 
@@ -960,8 +956,8 @@ def test_local_deps_missing_with_pypi_fallback(tmp_path: Path) -> None:
 
     # Should use PyPI alternatives when available
     assert "numpy" in deps.dependencies
-    assert "company-dep1>=1.0" in deps.dependencies
-    assert "company-dep2[extras]>=2.0" in deps.dependencies
+    assert "company-dep1 >=1.0" in deps.dependencies
+    assert "company-dep2[extras] >=2.0" in deps.dependencies
     # missing-dep3 should be skipped (no PyPI alternative)
     assert not any("missing-dep3" in dep for dep in deps.dependencies)
     # No file:// URLs since paths don't exist

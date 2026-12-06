@@ -11,22 +11,13 @@ from typing import TYPE_CHECKING
 import pytest
 from ruamel.yaml import YAML
 
-from unidep import (
-    find_requirements_files,
-    parse_local_dependencies,
-    parse_requirements,
-    resolve_conflicts,
-)
+from unidep import find_requirements_files, parse_local_dependencies, parse_requirements
+from unidep._conflicts import resolve_conflicts
 
 from .helpers import maybe_as_toml
 
 if TYPE_CHECKING:
-    import sys
-
-    if sys.version_info >= (3, 8):
-        from typing import Literal
-    else:  # pragma: no cover
-        from typing_extensions import Literal
+    from typing import Literal
 
 
 REPO_ROOT = Path(__file__).parent.parent
@@ -70,9 +61,8 @@ def test_circular_local_dependencies(
     # Only convert r1 to toml, not r2, because we want to test that
     with pytest.warns(DeprecationWarning, match="is deprecated since 0.42.0"):
         requirements = parse_requirements(r1, r2, verbose=False)
-    # Both will be duplicated because of the circular dependency
-    # but `resolve_conflicts` will remove the duplicates
-    assert len(requirements.requirements["adaptive"]) == 4
+    # Each project contributes its base requirements only once, even in a cycle.
+    assert len(requirements.requirements["adaptive"]) == 2
     assert len(requirements.requirements["adaptive-scheduler"]) == 2
     resolved = resolve_conflicts(requirements.requirements, requirements.platforms)
     assert len(resolved["adaptive"]) == 1
@@ -257,7 +247,7 @@ def test_nonexistent_local_dependencies(
         ),
     )
     r1 = maybe_as_toml(toml_or_yaml, r1)
-    with pytest.raises(FileNotFoundError, match="not found."):
+    with pytest.raises(FileNotFoundError, match=r"not found\."):
         parse_local_dependencies(r1, verbose=False, check_pip_installable=False)
 
 
@@ -520,7 +510,7 @@ def test_parse_local_dependencies_missing(
             """,
         ),
     )
-    with pytest.raises(FileNotFoundError, match="not found."):
+    with pytest.raises(FileNotFoundError, match=r"not found\."):
         parse_local_dependencies(r1, verbose=True, raise_if_missing=True)
 
     local_dependencies = parse_local_dependencies(

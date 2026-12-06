@@ -268,7 +268,7 @@ def test_very_long_pypi_alternative_names(tmp_path: Path) -> None:
         include_local_dependencies=True,
     )
     assert "numpy" in deps.dependencies
-    assert long_name in deps.dependencies
+    assert long_name.replace(">=", " >=") in deps.dependencies
 
 
 def test_special_characters_in_paths(tmp_path: Path) -> None:
