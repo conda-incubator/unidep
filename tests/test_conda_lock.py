@@ -530,7 +530,7 @@ def test_conda_lock_reconciles_hash_hit(
         )
         env = (tmp_path / "tmp.environment.yaml").read_text()
         assert YAML(typ="safe").load(env)["dependencies"] == (
-            ["pip >=24", "zlib", "pip"] if pip_selector else ["pip >=24", "zlib"]
+            ["pip >=24", "pip", "zlib"] if pip_selector else ["pip >=24", "zlib"]
         )
         if pip_selector:
             assert "pip >=24  # [linux64]" in env
@@ -560,9 +560,12 @@ def test_conda_lock_rejects_skipping_pip_bootstrap(
     solver.assert_not_called()
 
 
+@pytest.mark.parametrize("initial_only_global", [False, True])
 def test_partial_platform_refresh_preserves_other_exclusions(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    *,
+    initial_only_global: bool,
 ) -> None:
     app = tmp_path / "app"
     app.mkdir()
@@ -583,12 +586,16 @@ def test_partial_platform_refresh_preserves_other_exclusions(
     ) -> None:
         assert not extra_flags
         environment = YAML(typ="safe").load(env_file)
-        assert environment["platforms"] == (
-            ["linux-64"] if check_input_hash else list(targets)
-        )
+        platforms = environment["platforms"]
+        assert check_input_hash == (len(platforms) == 1)
+        runtime = "python" if check_input_hash else "old-runtime"
         pip = {"name": "pip", "manager": "conda", "version": "25.0", "dependencies": {}}
-        packages = [{**pip, "platform": target} for target in targets]
-        if check_input_hash:
+        packages = [
+            {**pip, "platform": "linux-64"},
+            {**pip, "platform": "osx-arm64", "dependencies": {runtime: ""}},
+            {**pip, "platform": "osx-arm64", "name": runtime},
+        ]
+        if platforms == ["linux-64"]:
             assert environment["dependencies"] == [{"pip": ["private-linux"]}]
             packages.append(
                 {
@@ -604,13 +611,26 @@ def test_partial_platform_refresh_preserves_other_exclusions(
     args = ["unidep", "conda-lock", "-d", str(tmp_path)]
     with patch("unidep._conda_lock._run_conda_lock", side_effect=solve):
         initial_flags = "-p linux-64 -p osx-arm64 --skip-dependency private-linux --skip-dependency private-mac".split()
-        monkeypatch.setattr(sys, "argv", [*args, *initial_flags])
+        only = ["--only-global"] if initial_only_global else []
+        monkeypatch.setattr(sys, "argv", [*args, *initial_flags, *only])
         main()
         initial = {
             SKIPPED_KEY: '{"linux-64": ["private-linux"], "osx-arm64": ["private-mac"]}',
         }
-        for path in (global_lock, sublock):
-            _assert_custom_metadata(path, initial)
+        _assert_custom_metadata(global_lock, initial)
+        if initial_only_global:
+            assert not sublock.exists()
+        else:
+            _assert_custom_metadata(sublock, initial)
+            assert any(
+                p["name"] == "old-runtime"
+                for p in YAML(typ="safe").load(sublock)["package"]
+            )
+
+        # An intervening global-only refresh replaces a package from the old macOS closure.
+        mac_refresh = "-p osx-arm64 --only-global --check-input-hash --skip-dependency private-mac".split()
+        monkeypatch.setattr(sys, "argv", [*args, *mac_refresh])
+        main()
 
         monkeypatch.setattr(
             sys,
@@ -620,11 +640,12 @@ def test_partial_platform_refresh_preserves_other_exclusions(
         main()
     for path in (global_lock, sublock):
         _assert_custom_metadata(path, {SKIPPED_KEY: '{"osx-arm64": ["private-mac"]}'})
-    assert {
-        (p["platform"], p["name"]) for p in YAML(typ="safe").load(sublock)["package"]
-    } == {
+    data = YAML(typ="safe").load(sublock)
+    assert data["metadata"]["platforms"] == list(targets)
+    assert {(p["platform"], p["name"]) for p in data["package"]} == {
         ("linux-64", "private-linux"),
         ("osx-arm64", "pip"),
+        ("osx-arm64", "python"),
     }
 
 
@@ -684,7 +705,7 @@ def test_handle_missing_keys(capsys: pytest.CaptureFixture) -> None:
             locked_keys=locked_keys,
             missing_keys=missing_keys,
             locked=locked,
-            skip_keys=(),
+            skip_keys={},
         )
         mock.assert_called_once()
 
@@ -720,7 +741,7 @@ def test_handle_missing_keys_adds_matching_conda_package() -> None:
             locked_keys=locked_keys,
             missing_keys=missing_keys,
             locked=locked,
-            skip_keys=dependency_name_keys(["My_Private"]),
+            skip_keys={"linux-64": dependency_name_keys(["My_Private"])},
         )
 
     assert missing_keys == set()

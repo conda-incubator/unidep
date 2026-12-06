@@ -2181,10 +2181,10 @@ def test_partial_lock_dry_run_from_active_sources(
     lock.write_text(
         "# File generated with: `unidep conda-lock --skip-dependency some-pkg`\n"
         f"{metadata}package:\n"
-        "  - {name: TRANSITIVE-PKG, manager: pip, platform: linux-64}\n"
-        "  - {name: some-pkg, manager: pip, platform: win-64}\n"
-        "  - {name: conda-alt, manager: conda, platform: linux-64}\n"
-        "  - {name: wrong-alt, manager: conda, platform: linux-64}\n",
+        "  - {name: TRANSITIVE-PKG, manager: pip, platform: linux-64, version: '1'}\n"
+        "  - {name: some-pkg, manager: pip, platform: win-64, version: '2'}\n"
+        "  - {name: conda-alt, manager: conda, platform: linux-64, version: '2'}\n"
+        "  - {name: wrong-alt, manager: conda, platform: linux-64, version: '2'}\n",
     )
     command = (
         ["install-all", "-d", str(tmp_path)]

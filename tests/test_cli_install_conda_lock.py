@@ -242,11 +242,49 @@ def test_install_repairs_extras_when_base_or_alternative_is_locked(
     )
     lock.write_text(
         'metadata:\n  custom_metadata:\n    unidep.skipped_dependencies: \'{"linux-64": ["requests"]}\'\n'
-        f"package:\n  - {{name: {locked_name}, manager: {manager}, platform: linux-64}}\n",
+        f"package:\n  - {{name: {locked_name}, manager: {manager}, platform: linux-64, version: '2.31'}}\n",
     )
     monkeypatch.setattr(sys, "argv", [*args, "--dry-run", "--skip-local", "--no-uv"])
     main()
     assert " -m pip install requests[socks]" in capsys.readouterr().out
+    mock_subprocess_run.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("pin", "version", "repair"),
+    [
+        (">=2.32", "2.31", True),
+        (">=2.30", "2.31", False),
+        ("=2.31", "2.31", False),
+        (">=2.30 ; python_version >= '3.10'", "2.31rc1", False),
+        (">=2.30", "not-pep440", True),
+        ("@ https://example.com/requests.whl", "2.31", True),
+    ],
+)
+def test_install_checks_locked_version_for_a_pinned_pip_requirement(
+    partial_install: tuple[Path, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    mock_subprocess_run: Mock,
+    capsys: pytest.CaptureFixture[str],
+    pin: str,
+    version: str,
+    *,
+    repair: bool,
+) -> None:
+    lock, args = partial_install
+    lock.with_name("requirements.yaml").write_text(
+        f"dependencies:\n  - pip: requests {pin}\n",
+    )
+    lock.write_text(
+        'metadata:\n  custom_metadata:\n    unidep.skipped_dependencies: \'{"linux-64": ["requests"]}\'\n'
+        f"package:\n  - {{name: requests, manager: pip, platform: linux-64, version: '{version}'}}\n",
+    )
+    monkeypatch.setattr(sys, "argv", [*args, "--dry-run", "--skip-local", "--no-uv"])
+    main()
+    output = capsys.readouterr().out
+    assert ("Installing pip dependencies" in output) == repair
+    if repair:
+        assert f" -m pip install requests {pin}" in output
     mock_subprocess_run.assert_not_called()
 
 

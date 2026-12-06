@@ -17,10 +17,13 @@ import shutil
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from importlib import resources as importlib_resources
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple, cast, get_args
 
+from packaging.specifiers import InvalidSpecifier, SpecifierSet
+from packaging.version import InvalidVersion, Version
 from ruamel.yaml import YAML
 
 from unidep._cli_output import print_command, print_phase, rich_class
@@ -68,6 +71,7 @@ from unidep.utils import (
     parse_folder_or_filename,
     parse_package_str,
     resolve_platforms,
+    split_pip_marker,
     warn,
 )
 
@@ -1308,11 +1312,32 @@ def plan_lock_repair(
     if exclusions is None or not exclusions.skipped or (skip_pip and skip_conda):
         return [], []
 
-    def is_locked(spec: Spec) -> bool:
-        return (
-            spec.which,
-            dependency_name_key(spec.name, spec.which),
-        ) in exclusions.locked
+    def is_locked(spec: Spec, required: Spec) -> bool:
+        versions = exclusions.locked.get(
+            (spec.which, dependency_name_key(spec.name, spec.which)),
+        )
+        if not versions or required.which == "conda":
+            return bool(versions)
+        pin, _ = split_pip_marker(required.pin or "")
+        if not pin:
+            return True
+        tokens = (token.strip() for token in pin.split(","))
+        try:
+            specifiers = SpecifierSet(
+                ",".join(
+                    f"={token}"
+                    if token.startswith("=") and not token.startswith("==")
+                    else token
+                    for token in tokens
+                ),
+            )
+        except InvalidSpecifier:
+            return False
+        for version in versions:
+            with suppress(InvalidVersion):
+                if specifiers.contains(Version(version), prereleases=True):
+                    return True
+        return False
 
     allowlist = dependency_name_keys(exclusions.skipped)
     pip_specs = []
@@ -1323,11 +1348,11 @@ def plan_lock_repair(
         if (spec.which, candidate.normalized_name) not in allowlist:
             continue
         if not any(req.extras for req in candidate.requirements) and (
-            is_locked(spec)
+            is_locked(spec, spec)
             or any(
                 (alt := req.alternative) is not None
                 and platform in (alt.platforms() or [platform])
-                and is_locked(alt)
+                and is_locked(alt, spec)
                 for req in candidate.requirements
             )
         ):
