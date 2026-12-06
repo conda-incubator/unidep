@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, NamedTuple
 from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterable, Mapping, Sequence
     from pathlib import Path
 
 
@@ -52,20 +52,27 @@ class PipIndexArguments(NamedTuple):
     display: list[str]
 
 
+def pip_index_env_var_names(pip_indices: Iterable[str]) -> tuple[str, ...]:
+    """Return the unique variable names referenced by pip index URLs."""
+    names = {
+        match["braced"] or match["plain"]
+        for index in pip_indices
+        for match in _ENV_VAR_PATTERN.finditer(index)
+    }
+    return tuple(sorted(names))
+
+
 def _validate_pip_indices_env_vars(
     pip_indices: Sequence[str],
     *,
     dry_run: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> bool:
     """Validate that all env vars referenced by pip index URLs are set."""
-    missing_names = sorted(
-        {
-            match.group("braced") or match.group("plain")
-            for index in pip_indices
-            for match in _ENV_VAR_PATTERN.finditer(index)
-            if (match.group("braced") or match.group("plain")) not in os.environ
-        },
-    )
+    env = os.environ if env is None else env
+    missing_names = [
+        name for name in pip_index_env_var_names(pip_indices) if name not in env
+    ]
     if not missing_names:
         return True
     names = ", ".join(missing_names)
@@ -77,17 +84,6 @@ def _validate_pip_indices_env_vars(
         raise MissingPipIndexEnvironmentVariablesError(msg)
     print(f"Dry run: {msg}", file=sys.stderr)
     return False
-
-
-def _expand_pip_indices_for_installer(
-    pip_indices: Sequence[str],
-    *,
-    dry_run: bool,
-) -> tuple[str, ...]:
-    """Expand index env vars for installation, allowing placeholders in previews."""
-    if not _validate_pip_indices_env_vars(pip_indices, dry_run=dry_run):
-        return tuple(pip_indices)
-    return tuple(os.path.expandvars(index) for index in pip_indices)
 
 
 def normalize_pip_indices(pip_indices: Sequence[str] | None) -> tuple[str, ...]:
@@ -110,10 +106,20 @@ def build_pip_index_arguments(
     pip_indices: Sequence[str],
     *,
     dry_run: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Build pip/uv index arguments from the configured URLs."""
+    index_env = os.environ if env is None else env
+    if not _validate_pip_indices_env_vars(pip_indices, dry_run=dry_run, env=index_env):
+        return _format_pip_index_arguments(pip_indices)
     return _format_pip_index_arguments(
-        _expand_pip_indices_for_installer(pip_indices, dry_run=dry_run),
+        [
+            _ENV_VAR_PATTERN.sub(
+                lambda match: index_env[match["braced"] or match["plain"]],
+                index,
+            )
+            for index in pip_indices
+        ],
     )
 
 
@@ -121,13 +127,17 @@ def prepare_pip_index_arguments(
     pip_indices: Sequence[str],
     *,
     dry_run: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> PipIndexArguments:
     """Keep expanded credentials out of the display argv, even in URL paths."""
     display_args = _format_pip_index_arguments(pip_indices)
     if dry_run:
-        _validate_pip_indices_env_vars(pip_indices, dry_run=True)
+        _validate_pip_indices_env_vars(pip_indices, dry_run=True, env=env)
         return PipIndexArguments([], display_args)
-    return PipIndexArguments(build_pip_index_arguments(pip_indices), display_args)
+    return PipIndexArguments(
+        build_pip_index_arguments(pip_indices, env=env),
+        display_args,
+    )
 
 
 def _redact_userinfo(authority: str) -> str:

@@ -225,6 +225,7 @@ def test_yaml_top_level_dash_keys_preserve_selectors_and_nested_keys(
         """\
         requires-unidep: ">=3.4.1"
         pip-indices: https://example.org/simple/
+        env-vars: {_Repo_TOKEN: {command: [get-token]}}
         includes: [./unused]
         local-dependencies: [{local: ./local, use: pypi, pypi: local-pkg}]
         platforms: [win-arm64]
@@ -241,6 +242,7 @@ def test_yaml_top_level_dash_keys_preserve_selectors_and_nested_keys(
 
     assert parsed.platforms == ["win-arm64"]
     assert parsed.pip_indices == ("https://example.org/simple/",)
+    assert parsed.env_vars["_Repo_TOKEN"].command == ("get-token",)
     assert set(parsed.requirements) == {"base-pkg", "local-pkg"}
     assert {spec.selector for spec in parsed.requirements["base-pkg"]} == {"linux64"}
     assert set(parsed.optional_dependencies) == {"dev-tools"}
@@ -249,6 +251,7 @@ def test_yaml_top_level_dash_keys_preserve_selectors_and_nested_keys(
     assert tomllib.loads(yaml_to_toml(path))["tool"]["unidep"] == {
         "requires_unidep": ">=3.4.1",
         "pip_indices": "https://example.org/simple/",
+        "env_vars": {"_Repo_TOKEN": {"command": ["get-token"]}},
         "includes": ["./unused"],
         "local_dependencies": [
             {"local": "./local", "use": "pypi", "pypi": "local-pkg"},
@@ -292,7 +295,7 @@ def test_unknown_top_level_keys(
     path.write_text(content)
     location = f"`{path}`"
     valid = (
-        "channels, dependencies, local_dependencies, name, "
+        "channels, dependencies, env_vars, local_dependencies, name, "
         "optional_dependencies, pip_indices, platforms, "
     )
     if filename == "pyproject.toml":
@@ -308,6 +311,7 @@ def test_unknown_top_level_keys(
 @pytest.mark.parametrize(
     ("filename", "content", "key"),
     [
+        ("requirements.yaml", "env_vars: {}\nenv-vars: {}\n", "env_vars"),
         (
             "requirements.yaml",
             "optional_dependencies: {}\noptional-dependencies: {}\n",

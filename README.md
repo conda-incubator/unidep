@@ -171,6 +171,7 @@ Both files contain the following keys:
 - **optional_dependencies** (Optional): Dictionary with lists of optional dependencies.
 - **platforms** (Optional): List of platforms that are supported (used in `conda-lock`).
 - **pip_indices** (Optional): List of custom pip index URLs for private or alternative package repositories.
+- **env_vars** (Optional): Install-time commands to resolve environment variable placeholders in `pip_indices`.
 - **requires_unidep** (Optional): Version specifier for the `unidep` version required to parse the file.
 
 You can use hyphens (`-`) instead of underscores (`_`) in top-level keys (e.g., `optional-dependencies`), and unknown top-level keys raise an error.
@@ -407,7 +408,7 @@ When `pip_indices` is specified for `unidep install` (using pip or uv):
 
 1. **First index replaces the default**: UniDep passes the first URL as `--index-url`. List `https://pypi.org/simple/` explicitly if you still want PyPI available.
 2. **Subsequent indices are extra**: UniDep passes each remaining URL as `--extra-index-url`.
-3. **Environment variable validation**: Variables like `${PRIVATE_REPO_TOKEN}` are validated before invoking installers. Installer command arguments receive expanded values; generated environment files preserve the `${VAR}` placeholders so secrets are not written to disk.
+3. **Environment variable validation**: Placeholders such as `$PRIVATE_REPO_TOKEN` and `${PRIVATE_REPO_TOKEN}` are validated before invoking installers. Only installer arguments receive expanded values; generated environment files preserve placeholders.
 4. **Automatic deduplication**: Duplicate URLs are automatically removed while preserving order
 
 `pip` considers candidates from all configured indices together, without index priority. `uv` defaults to `first-index`: it checks `--extra-index-url` entries before `--index-url` and considers candidates only from the first index that contains the package. Set `UV_INDEX_STRATEGY` if you need different behavior.
@@ -432,6 +433,36 @@ pip_indices = [
     "https://download.pytorch.org/whl/cpu",  # Extra index; uv checks it first
 ]
 ```
+
+#### Resolve credentials at install time
+
+Use `env_vars` to fetch short-lived credentials for `pip_indices` during `unidep install` or `unidep install-all`:
+
+```yaml
+# requirements.yaml
+pip_indices: https://token:${PRIVATE_REPO_TOKEN}@private.example.com/simple/
+env_vars:
+  PRIVATE_REPO_TOKEN:
+    command: [my-token-helper, --repository, private]
+    refresh: always
+```
+
+```toml
+# pyproject.toml
+[tool.unidep]
+pip_indices = ["https://token:${PRIVATE_REPO_TOKEN}@private.example.com/simple/"]
+
+[tool.unidep.env_vars.PRIVATE_REPO_TOKEN]
+command = ["my-token-helper", "--repository", "private"]
+refresh = "always"
+```
+
+The default `refresh: missing` uses an existing environment variable, even if it is empty. `refresh: always` runs the command even when the variable is set. UniDep runs at most one command per referenced variable per install, without a shell, in the caller's working directory (not the requirements file's directory). The command must emit one non-empty line of UTF-8 to stdout within 60 seconds. If multiple files define the same variable, their command and refresh policy must agree.
+
+Resolved values are used only for pip index arguments; they are not exported to the environment or written to generated files. Commands do not run for `--dry-run` or for non-install commands such as `merge`, `conda-lock`, `pixi`, `pip`, `conda`, and `pip-compile`.
+
+> [!WARNING]
+> Installing can execute commands from any selected requirements file, including discovered or transitive files, with your user permissions. Review those files before installing, or pass `--no-env-commands` to `install` or `install-all` to use only existing environment variables for these placeholders. This flag does not disable package build scripts.
 
 #### Generated Output
 
@@ -872,7 +903,7 @@ usage: unidep install [-h] [-v] [-e] [--skip-local] [--skip-pip]
                       [--no-dependencies]
                       [--conda-executable {conda,mamba,micromamba}]
                       [-n CONDA_ENV_NAME | -p CONDA_ENV_PREFIX] [--dry-run]
-                      [--ignore-pin IGNORE_PIN]
+                      [--no-env-commands] [--ignore-pin IGNORE_PIN]
                       [--overwrite-pin OVERWRITE_PIN] [-f CONDA_LOCK_FILE]
                       [--no-uv]
                       files [files ...]
@@ -926,6 +957,8 @@ options:
                         currently active environment path is used, unless
                         `--conda-env-name` is provided
   --dry-run, --dry      Only print the commands that would be run
+  --no-env-commands     Do not run configured commands for pip index
+                        credentials
   --ignore-pin IGNORE_PIN
                         Ignore the version pin for a specific package, e.g.,
                         `--ignore-pin numpy`. This option can be repeated to
@@ -953,40 +986,39 @@ See `unidep install-all -h` for more information:
 
 <!-- CODE:BASH:START -->
 <!-- echo '```bash' -->
-<!-- unidep install -h -->
+<!-- unidep install-all -h -->
 <!-- echo '```' -->
 <!-- CODE:END -->
 <!-- OUTPUT:START -->
 <!-- ⚠️ This content is auto-generated by `markdown-code-runner`. -->
 ```bash
-usage: unidep install [-h] [-v] [-e] [--skip-local] [--skip-pip]
-                      [--skip-conda] [--skip-dependency SKIP_DEPENDENCY]
-                      [--no-dependencies]
-                      [--conda-executable {conda,mamba,micromamba}]
-                      [-n CONDA_ENV_NAME | -p CONDA_ENV_PREFIX] [--dry-run]
-                      [--ignore-pin IGNORE_PIN]
-                      [--overwrite-pin OVERWRITE_PIN] [-f CONDA_LOCK_FILE]
-                      [--no-uv]
-                      files [files ...]
+usage: unidep install-all [-h] [-d DIRECTORY] [--depth DEPTH] [-v] [-e]
+                          [--skip-local] [--skip-pip] [--skip-conda]
+                          [--skip-dependency SKIP_DEPENDENCY]
+                          [--no-dependencies]
+                          [--conda-executable {conda,mamba,micromamba}]
+                          [-n CONDA_ENV_NAME | -p CONDA_ENV_PREFIX]
+                          [--dry-run] [--no-env-commands]
+                          [--ignore-pin IGNORE_PIN]
+                          [--overwrite-pin OVERWRITE_PIN] [-f CONDA_LOCK_FILE]
+                          [--no-uv]
 
-Automatically install all dependencies from one or more `requirements.yaml` or
-`pyproject.toml` files. This command first installs dependencies with Conda,
-then with Pip. Finally, it installs local packages (those containing the
-`requirements.yaml` or `pyproject.toml` files) using `pip install [-e]
-./project`. Example usage: `unidep install .` for a single project. For
-multiple projects: `unidep install ./project1 ./project2`. The command accepts
-both file paths and directories containing a `requirements.yaml` or
-`pyproject.toml` file. Use `--editable` or `-e` to install the local packages
-in editable mode. See `unidep install-all` to install all `requirements.yaml`
-or `pyproject.toml` files in and below the current folder.
-
-positional arguments:
-  files                 The `requirements.yaml` or `pyproject.toml` file(s) to
-                        parse or folder(s) that contain those file(s), by
-                        default `.`
+Install dependencies from all `requirements.yaml` or `pyproject.toml` files
+found in the current directory or specified directory. This command first
+installs dependencies using Conda, then Pip, and finally the local packages.
+Example usage: `unidep install-all` to install dependencies from all
+`requirements.yaml` or `pyproject.toml` files in the current directory. Use
+`--directory ./path/to/dir` to specify a different directory. Use `--depth` to
+control the depth of directory search. Add `--editable` or `-e` for installing
+local packages in editable mode.
 
 options:
   -h, --help            show this help message and exit
+  -d, --directory DIRECTORY
+                        Base directory to scan for `requirements.yaml` or
+                        `pyproject.toml` file(s), by default `.`
+  --depth DEPTH         Maximum depth to scan for `requirements.yaml` or
+                        `pyproject.toml` files, by default 1
   -v, --verbose         Print verbose output
   -e, --editable        Install the project in editable mode
   --skip-local          Skip installing local dependencies
@@ -1018,6 +1050,8 @@ options:
                         currently active environment path is used, unless
                         `--conda-env-name` is provided
   --dry-run, --dry      Only print the commands that would be run
+  --no-env-commands     Do not run configured commands for pip index
+                        credentials
   --ignore-pin IGNORE_PIN
                         Ignore the version pin for a specific package, e.g.,
                         `--ignore-pin numpy`. This option can be repeated to

@@ -12,13 +12,14 @@ from unittest.mock import patch
 import pytest
 import yaml
 
-from unidep._cli import _install_command, _merge_command
+from unidep._cli import _install_command, _merge_command, main
 from unidep._conda_lock import _conda_lock_global
 from unidep._pip_indices import MissingPipIndexEnvironmentVariablesError
 
 if TYPE_CHECKING:
     from pathlib import Path
     from typing import NoReturn
+    from unittest.mock import MagicMock
 
 PRIVATE_INDEX = "https://user:${UNIDEP_TEST_TOKEN}@private.example/simple/"
 PUBLIC_INDEX = "https://pypi.org/simple/"
@@ -49,8 +50,20 @@ def index_projects(tmp_path: Path) -> list[Path]:
     return [first, second]
 
 
+@pytest.fixture
+def index_command_projects(index_projects: list[Path]) -> list[Path]:
+    first = index_projects[0]
+    first.write_text(
+        first.read_text()
+        + "env_vars: {UNIDEP_TEST_TOKEN: {command: [refresh-index], refresh: always}}\n",
+    )
+    return index_projects
+
+
+@patch("subprocess.run")
 def test_merge_preserves_unset_indices_in_file_order(
-    index_projects: list[Path],
+    run: MagicMock,
+    index_command_projects: list[Path],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -59,7 +72,7 @@ def test_merge_preserves_unset_indices_in_file_order(
     _merge_command(
         depth=1,
         directory=tmp_path,
-        files=index_projects,
+        files=index_command_projects,
         name="merged",
         output=output,
         stdout=False,
@@ -72,13 +85,16 @@ def test_merge_preserves_unset_indices_in_file_order(
     )
 
     spec = yaml.safe_load(output.read_text())
+    run.assert_not_called()
     assert spec["pip-repositories"] == [PRIVATE_INDEX, PUBLIC_INDEX]
     assert {"pip": ["private-package", "public-package"]} in spec["dependencies"]
 
 
 @pytest.mark.parametrize("token_is_set", [False, True])
+@patch("subprocess.run")
 def test_global_lock_validates_indices_before_writing_environment(
-    index_projects: list[Path],
+    subprocess_run: MagicMock,
+    index_command_projects: list[Path],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     token_is_set: bool,  # noqa: FBT001
@@ -99,7 +115,7 @@ def test_global_lock_validates_indices_before_writing_environment(
         lock = _conda_lock_global(
             depth=1,
             directory=tmp_path,
-            files=index_projects,
+            files=index_command_projects,
             platforms=["linux-64"],
             verbose=False,
             check_input_hash=False,
@@ -110,6 +126,7 @@ def test_global_lock_validates_indices_before_writing_environment(
             lockfile="conda-lock.yml",
         )
 
+    subprocess_run.assert_not_called()
     if not token_is_set:
         run.assert_not_called()
         assert not (tmp_path / "tmp.environment.yaml").exists()
@@ -123,6 +140,75 @@ def test_global_lock_validates_indices_before_writing_environment(
         PRIVATE_INDEX,
         PUBLIC_INDEX,
     ]
+
+
+@pytest.mark.parametrize("command", ["pixi", "pip"])
+def test_export_does_not_run_env_commands(
+    command: str,
+    index_command_projects: list[Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    output = index_command_projects[0].parent / "pixi.toml"
+    flags = ["--output", str(output)] if command == "pixi" else []
+    monkeypatch.setenv("UNIDEP_TEST_TOKEN", "ambient-secret")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["unidep", command, "-f", str(index_command_projects[0]), *flags],
+    )
+    with patch("subprocess.run") as run:
+        main()
+    run.assert_not_called()
+    text = output.read_text() if command == "pixi" else capsys.readouterr().out
+    assert "private-package" in text
+    assert "ambient-secret" not in text
+
+
+@pytest.mark.parametrize(
+    ("flags", "installs"),
+    [
+        ([], 2),
+        (["--skip-pip"], 1),
+        (["--skip-pip", "--skip-local"], 0),
+        (["--dry-run"], 0),
+    ],
+)
+def test_install_refreshes_only_for_active_indices(
+    flags: list[str],
+    installs: int,
+    index_command_projects: list[Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    project = index_command_projects[0]
+    (project.parent / "setup.py").write_text("from setuptools import setup\nsetup()\n")
+    template = PRIVATE_INDEX + "$UNIDEP_TEST_TOKEN/"
+    project.write_text(project.read_text().replace(PRIVATE_INDEX, template))
+    monkeypatch.delenv("UNIDEP_TEST_TOKEN", raising=False)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["unidep", "install", str(project), "--skip-conda", "--no-uv", *flags],
+    )
+    with patch("subprocess.run") as run:
+        run.return_value = subprocess.CompletedProcess(
+            ("refresh-index",),
+            0,
+            b"fresh-secret\n",
+        )
+        main()
+
+    commands = [call.args[0] for call in run.call_args_list]
+    assert commands.count(("refresh-index",)) == bool(installs)
+    assert len(commands) == installs + bool(installs)
+    for command in commands[1:]:
+        assert (
+            "https://user:fresh-secret@private.example/simple/fresh-secret/" in command
+        )
+    out, err = capsys.readouterr()
+    assert "fresh-secret" not in out + err
+    assert bool(err) == ("--dry-run" in flags)
 
 
 @pytest.mark.parametrize(
@@ -277,7 +363,7 @@ def test_installer_uses_index_template_in_logs_and_exceptions(
         assert literal_url in invoked
         assert failure is not None
         assert template in failure.value.cmd
-        output += str(failure.value)
+        output += str(failure.value) + repr(failure.value) + repr(failure.value.args)
     assert template in captured.out
     assert "https://***@private.example/simple/?token=***" in captured.out
     assert expanded_value not in output

@@ -13,7 +13,31 @@ import yaml
 
 from unidep._cli import main
 from unidep._conda_env import create_conda_env_specification
-from unidep._pip_indices import build_pip_index_arguments, prepare_pip_index_arguments
+from unidep._pip_indices import (
+    MissingPipIndexEnvironmentVariablesError,
+    build_pip_index_arguments,
+    prepare_pip_index_arguments,
+)
+
+
+def test_explicit_index_env_is_literal_and_does_not_fall_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    value = r"literal$OTHER\1"
+    template = "https://$TOKEN@example.test/${TOKEN}/%OTHER%"
+    monkeypatch.setenv("TOKEN", "ambient")
+    with pytest.raises(MissingPipIndexEnvironmentVariablesError, match="TOKEN"):
+        prepare_pip_index_arguments([template], env={})
+
+    args = prepare_pip_index_arguments(
+        [template],
+        env={"TOKEN": value, "OTHER": "unused"},
+    )
+    assert args.installer == [
+        "--index-url",
+        f"https://{value}@example.test/{value}/%OTHER%",
+    ]
+    assert args.display == ["--index-url", template]
 
 
 class TestBuildPipIndexArguments:
@@ -484,13 +508,17 @@ dependencies:
 class TestPipIndicesIntegration:
     """Integration tests for pip_indices throughout the workflow."""
 
-    def test_install_all_reports_missing_env_var_without_traceback(
+    @pytest.mark.parametrize("command", ["install", "install-all"])
+    @pytest.mark.parametrize("opt_out", [False, True])
+    def test_install_reports_env_errors_without_traceback(
         self,
+        command: str,
+        opt_out: bool,  # noqa: FBT001
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
         capsys: pytest.CaptureFixture[str],
     ) -> None:
-        """Test missing pip_indices env vars produce a clean CLI error."""
+        """Report missing variables and failed resolver commands without tracebacks."""
         project = tmp_path / "project"
         project.mkdir()
         (project / "requirements.yaml").write_text(
@@ -498,6 +526,9 @@ class TestPipIndicesIntegration:
                 """\
                 pip_indices:
                   - https://${PRIVATE_INDEX_TOKEN}@private.example/simple/
+                env_vars:
+                  PRIVATE_INDEX_TOKEN:
+                    command: [nonexistent-unidep-test-env-resolver]
                 dependencies:
                   - pip: private-package
                 """,
@@ -509,13 +540,15 @@ class TestPipIndicesIntegration:
             "argv",
             [
                 "unidep",
-                "install-all",
-                "--directory",
-                str(tmp_path),
-                "--depth",
-                "1",
+                command,
+                *(
+                    ["--directory", str(tmp_path), "--depth", "1"]
+                    if command == "install-all"
+                    else [str(project)]
+                ),
                 "--skip-conda",
                 "--skip-local",
+                *(["--no-env-commands"] if opt_out else []),
             ],
         )
 
@@ -524,11 +557,12 @@ class TestPipIndicesIntegration:
 
         captured = capsys.readouterr()
         assert excinfo.value.code == 1
+        (error,) = captured.err.splitlines()
+        assert "PRIVATE_INDEX_TOKEN" in error
         assert (
-            "Unresolved environment variable(s) PRIVATE_INDEX_TOKEN in pip_indices"
-            in captured.err
-        )
-        assert "Traceback" not in captured.err
+            "Unresolved environment variable" if opt_out else "was not found"
+        ) in error
+        assert "nonexistent-unidep-test-env-resolver" not in error
 
     def test_full_workflow_with_indices(self, tmp_path: Path) -> None:
         """Test complete workflow from parsing to environment generation."""

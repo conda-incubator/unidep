@@ -121,7 +121,14 @@ def test_pip_install_local_error_redacts_index_credentials(
             flags=None,
         )
 
-    assert "synthetic-token" not in str(exc_info.value)
+    assert all(
+        "synthetic-token" not in text
+        for text in (
+            str(exc_info.value),
+            repr(exc_info.value),
+            repr(exc_info.value.args),
+        )
+    )
     assert "https://***@private.example.com/simple/" in str(exc_info.value)
 
 

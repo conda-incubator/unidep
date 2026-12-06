@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from difflib import get_close_matches
 from itertools import count
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 from packaging.requirements import Requirement
@@ -23,6 +24,7 @@ from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
 
 from unidep._conflicts import extract_version_operator
+from unidep._env_vars import EnvVarCommand, parse_env_vars
 from unidep._version import __version__
 from unidep.platform_definitions import Platform, Spec, platforms_from_selector
 from unidep.utils import (
@@ -174,6 +176,7 @@ class ParsedRequirements(NamedTuple):
     dependency_entries: list[DependencyEntry]
     optional_dependency_entries: dict[str, list[DependencyEntry]]
     pip_indices: tuple[str, ...] = ()
+    env_vars: Mapping[str, EnvVarCommand] = MappingProxyType({})
 
 
 class Requirements(NamedTuple):
@@ -250,6 +253,22 @@ def _collect_pip_indices(data: dict[str, Any]) -> list[str]:
     return indices
 
 
+def _merge_env_vars(
+    raw: object,
+    *,
+    source: Path,
+    merged: dict[str, tuple[EnvVarCommand, Path]],
+) -> None:
+    for name, spec in parse_env_vars(raw, source=source).items():
+        previous, previous_source = merged.setdefault(name, (spec, source))
+        if spec != previous:
+            msg = (
+                f"Conflicting `env_vars` definitions for {name} in "
+                f"`{previous_source}` and `{source}`."
+            )
+            raise ValueError(msg)
+
+
 def _require_config_type(value: object, expected: type, field: str, path: Path) -> None:
     if not isinstance(value, expected):
         msg = f"{field} in `{path}` must be a {expected.__name__.lower()}."
@@ -281,6 +300,7 @@ def _normalize_config(data: object, path: Path) -> dict[str, Any]:
     allowed_keys = {
         "channels",
         "dependencies",
+        "env_vars",
         "includes",
         "local_dependencies",
         "name",
@@ -785,6 +805,7 @@ def _parse_requirements_internal(
     optional_dependency_entries: dict[str, list[DependencyEntry]] = defaultdict(list)
     channels: set[str] = set()
     pip_indices: list[str] = []  # Preserve order, first is primary
+    env_var_specs: dict[str, tuple[EnvVarCommand, Path]] = {}
     platforms: set[Platform] = set()
 
     if identifiers is None:
@@ -796,6 +817,11 @@ def _parse_requirements_internal(
             for index in _collect_pip_indices(data):
                 if index not in pip_indices:
                     pip_indices.append(index)
+            _merge_env_vars(
+                data.get("env_vars", {}),
+                source=loaded.path,
+                merged=env_var_specs,
+            )
             platforms.update(data.get("platforms", []))
         for group, deps in _requirement_sequences(loaded):
             target_specs = requirements
@@ -831,6 +857,7 @@ def _parse_requirements_internal(
         dependency_entries,
         defaultdict_to_dict(optional_dependency_entries),
         tuple(pip_indices),
+        {name: spec for name, (spec, _) in env_var_specs.items()},
     )
 
 
