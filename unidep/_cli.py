@@ -31,7 +31,6 @@ from unidep._conda_env import (
 from unidep._conda_lock import (
     PartialLockError,
     conda_lock_command,
-    partition_lock_sources,
     read_lock_exclusions,
 )
 from unidep._dependencies_parsing import (
@@ -60,6 +59,7 @@ from unidep.platform_definitions import Platform
 from unidep.utils import (
     add_comment_to_file,
     dependency_name_key,
+    dependency_name_keys,
     escape_unicode,
     format_pip_requirement,
     get_package_version,
@@ -1314,21 +1314,22 @@ def plan_lock_repair(
             dependency_name_key(spec.name, spec.which),
         ) in exclusions.locked
 
+    allowlist = dependency_name_keys(exclusions.skipped)
     pip_specs = []
     conda_names = []
     selected = select_conda_like_requirements(entries, [platform])
     for candidate in selected.get(platform, []):
         spec = candidate.spec
-        if not any(
-            dependency_name_key(name, spec.which) == candidate.normalized_name
-            for name in exclusions.skipped
-        ):
+        if (spec.which, candidate.normalized_name) not in allowlist:
             continue
-        if is_locked(spec) or any(
-            (alt := req.alternative) is not None
-            and platform in (alt.platforms() or [platform])
-            and is_locked(alt)
-            for req in candidate.requirements
+        if not any(req.extras for req in candidate.requirements) and (
+            is_locked(spec)
+            or any(
+                (alt := req.alternative) is not None
+                and platform in (alt.platforms() or [platform])
+                and is_locked(alt)
+                for req in candidate.requirements
+            )
         ):
             continue
         if spec.which == "pip" and not skip_pip:
@@ -1725,8 +1726,7 @@ def _merge_command(
     optional_dependencies: list[str] | None = None,
     all_optional_dependencies: bool = False,
     validate_pip_indices: bool = False,
-    for_lock: bool = False,
-) -> set[str]:  # pragma: no cover
+) -> None:  # pragma: no cover
     # When using stdout, suppress verbose output
     verbose = verbose and not stdout
     if output is None:
@@ -1753,7 +1753,7 @@ def _merge_command(
         *found_files,
         ignore_pins=ignore_pins,
         overwrite_pins=overwrite_pins,
-        skip_dependencies=None if for_lock else skip_dependencies,
+        skip_dependencies=skip_dependencies,
         verbose=verbose,
         extras=extras,
     )
@@ -1766,21 +1766,12 @@ def _merge_command(
         declared_platforms=requirements.platforms,
         selector_platforms=_collect_selected_conda_like_platforms(env_entries),
     )
-    skipped: set[str] = set()
-    ensure_pip_platforms: list[Platform] = []
-    if for_lock:
-        env_entries, skipped, ensure_pip_platforms = partition_lock_sources(
-            env_entries,
-            skip_dependencies,
-            platforms,
-        )
     env_spec = create_conda_env_specification(
         env_entries,
         requirements.channels,
         requirements.pip_indices,
         platforms,
         selector=selector,
-        ensure_pip_platforms=ensure_pip_platforms,
     )
     if validate_pip_indices and env_spec.pip:
         _validate_pip_indices_env_vars(env_spec.pip_indices)
@@ -1791,7 +1782,6 @@ def _merge_command(
         print(
             f"✅ Generated environment file at `{output_file}` from {found_files_str}",
         )
-    return skipped
 
 
 def _pixi_command(

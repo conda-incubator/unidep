@@ -1051,7 +1051,9 @@ unidep install . -f conda-lock.yml -n myenv
 # Or: unidep install-all -f conda-lock.yml -n myenv
 ```
 
-UniDep installs the lock first, then installs omitted pip requirements from the active source files and requested extras. Those requirements are not locked: keep the source files available and set any credentials referenced by their `pip_indices` at install time. Use `--skip-pip`, `--skip-dependency NAME`, or `--no-dependencies` to opt out of pip repair. Omitted Conda requirements require regenerating the lock without those exclusions, or opting out with `--skip-conda`, `--skip-dependency NAME`, or `--no-dependencies`. Regenerate older partial locks to add the metadata needed for repair.
+UniDep installs the lock first, then installs omitted pip requirements from the active source files and requested extras. Keep those files available and set any credentials referenced by `pip_indices` at install time. You can defer those credentials at lock time only if no pip roots remain for the solver. Repair uses standard pip/uv resolution, which can also change dependency versions in the environment, so a partial lock is less reproducible than a complete lock.
+
+Use `--skip-pip`, `--skip-dependency NAME`, or `--no-dependencies` to opt out of pip repair. Omitted Conda requirements require regenerating the lock without those exclusions, or opting out with `--skip-conda`, `--skip-dependency NAME`, or `--no-dependencies`. Regenerate older partial locks to add the metadata needed for repair.
 
 See `unidep conda-lock -h` for more information:
 

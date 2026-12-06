@@ -31,6 +31,8 @@ from unidep.platform_definitions import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     from unidep.platform_definitions import CondaPip
 
 if sys.version_info >= (3, 11):
@@ -261,6 +263,16 @@ def dependency_name_key(name: str, manager: CondaPip) -> str:
     with contextlib.suppress(ValueError):  # Unmatched skip tokens need not be specs.
         name = parse_package_str(name).name
     return canonicalize_name(name.split("[", 1)[0]) if manager == "pip" else name
+
+
+def dependency_name_keys(names: Iterable[str]) -> dict[tuple[CondaPip, str], set[str]]:
+    """Index exclusion names by manager and normalized name, retaining spellings."""
+    keys: dict[tuple[CondaPip, str], set[str]] = defaultdict(set)
+    managers: tuple[CondaPip, ...] = ("conda", "pip")
+    for name in names:
+        for manager in managers:
+            keys[manager, dependency_name_key(name, manager)].add(name)
+    return dict(keys)
 
 
 def package_name_from_setup_cfg(file_path: Path) -> str:

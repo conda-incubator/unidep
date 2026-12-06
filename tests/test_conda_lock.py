@@ -25,7 +25,7 @@ from unidep._conda_lock import (
     _parse_conda_lock_packages,
     conda_lock_command,
 )
-from unidep.utils import remove_top_comments
+from unidep.utils import dependency_name_keys, remove_top_comments
 
 if TYPE_CHECKING:
     from unidep.platform_definitions import CondaPip, Platform
@@ -210,7 +210,10 @@ dependencies:
         data = yaml.load(f)
     assert data["platforms"] == ["linux-64"]
     assert data["dependencies"] == (["pip"] if skip else [{"pip": ["cuda-toolkit"]}])
-    _assert_custom_metadata(lock, {SKIPPED_KEY: json.dumps(skip)} if skip else None)
+    _assert_custom_metadata(
+        lock,
+        {SKIPPED_KEY: json.dumps({"linux-64": skip})} if skip else None,
+    )
 
 
 @pytest.mark.filterwarnings("ignore::DeprecationWarning")
@@ -272,6 +275,7 @@ pip_indices = [
 def _write_fake_lock_file(
     conda_lock_output: Path,
     packages: list[dict[str, object]],
+    platforms: tuple[Platform, ...] = ("linux-64",),
 ) -> None:
     yaml = YAML(typ="rt")
     with conda_lock_output.open("w") as fp:
@@ -279,9 +283,9 @@ def _write_fake_lock_file(
             {
                 "version": 1,
                 "metadata": {
-                    "content_hash": {"linux-64": "test"},
+                    "content_hash": dict.fromkeys(platforms, "test"),
                     "channels": [{"url": "conda-forge", "used_env_vars": []}],
-                    "platforms": ["linux-64"],
+                    "platforms": list(platforms),
                     "sources": ["tmp.environment.yaml"],
                 },
                 "package": [
@@ -329,7 +333,10 @@ dependencies = []
     core_lock = core / "conda-lock.yml"
     _write_fake_lock_file(core_lock, [])
     current = YAML(typ="safe").load(core_lock)
-    current["metadata"]["custom_metadata"] = {SKIPPED_KEY: '["old"]', "owner": "core"}
+    current["metadata"]["custom_metadata"] = {
+        SKIPPED_KEY: '{"linux-64": ["old"]}',
+        "owner": "core",
+    }
     YAML(typ="rt").dump(current, core_lock)
 
     def fake_run_conda_lock(
@@ -386,7 +393,7 @@ dependencies = []
     assert YAML(typ="safe").load(core_lock)["package"] == []
     _assert_custom_metadata(
         app_lock,
-        {SKIPPED_KEY: '["PRIVATE_CONFIG[extra]", "private-runtime"]'},
+        {SKIPPED_KEY: '{"linux-64": ["PRIVATE_CONFIG[extra]", "private-runtime"]}'},
     )
     _assert_custom_metadata(core_lock, {"owner": "core"})
 
@@ -485,9 +492,9 @@ def test_conda_lock_reconciles_hash_hit(
         "  - conda: zlib\n  - pip: out-of-scope  # [win]\n",
     )
     lock = tmp_path / "conda-lock.yml"
-    _write_fake_lock_file(lock, [])
+    _write_fake_lock_file(lock, [], ("linux-64", "osx-arm64"))
     data = YAML(typ="safe").load(lock)
-    data["metadata"]["custom_metadata"] = {SKIPPED_KEY: '["old"]'}
+    data["metadata"]["custom_metadata"] = {SKIPPED_KEY: '{"linux-64": ["old"]}'}
     if pip_selector:
         data["metadata"]["custom_metadata"]["owner"] = "team"
     YAML(typ="rt").dump(data, lock)
@@ -514,10 +521,16 @@ def test_conda_lock_reconciles_hash_hit(
             check_input_hash=True,
             extra_flags=[],
         )
-        _assert_custom_metadata(lock, {**expected, SKIPPED_KEY: '["Private_Pkg"]'})
+        _assert_custom_metadata(
+            lock,
+            {
+                **expected,
+                SKIPPED_KEY: '{"linux-64": ["Private_Pkg"], "osx-arm64": ["Private_Pkg"]}',
+            },
+        )
         env = (tmp_path / "tmp.environment.yaml").read_text()
         assert YAML(typ="safe").load(env)["dependencies"] == (
-            ["pip >=24", "pip", "zlib"] if pip_selector else ["pip >=24", "zlib"]
+            ["pip >=24", "zlib", "pip"] if pip_selector else ["pip >=24", "zlib"]
         )
         if pip_selector:
             assert "pip >=24  # [linux64]" in env
@@ -545,6 +558,86 @@ def test_conda_lock_rejects_skipping_pip_bootstrap(
     assert exc.value.code == 1
     assert "Cannot skip Conda `pip`" in capsys.readouterr().err
     solver.assert_not_called()
+
+
+def test_partial_platform_refresh_preserves_other_exclusions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "requirements.yaml").write_text(
+        "dependencies:\n  - pip: private-linux  # [linux64]\n"
+        "  - pip: private-mac  # [arm64]\n",
+    )
+    targets: tuple[Platform, ...] = ("linux-64", "osx-arm64")
+    global_lock = tmp_path / "conda-lock.yml"
+    sublock = app / "conda-lock.yml"
+
+    def solve(
+        env_file: Path,
+        output: Path,
+        *,
+        check_input_hash: bool,
+        extra_flags: list[str],
+    ) -> None:
+        assert not extra_flags
+        environment = YAML(typ="safe").load(env_file)
+        assert environment["platforms"] == (
+            ["linux-64"] if check_input_hash else list(targets)
+        )
+        pip = {"name": "pip", "manager": "conda", "version": "25.0", "dependencies": {}}
+        packages = [{**pip, "platform": target} for target in targets]
+        if check_input_hash:
+            assert environment["dependencies"] == [{"pip": ["private-linux"]}]
+            packages.append(
+                {
+                    **pip,
+                    "name": "private-linux",
+                    "manager": "pip",
+                    "platform": "linux-64",
+                },
+            )
+        # Model a rewritten global lock still containing both platforms, but no custom metadata.
+        _write_fake_lock_file(output, packages, targets)
+
+    args = ["unidep", "conda-lock", "-d", str(tmp_path)]
+    with patch("unidep._conda_lock._run_conda_lock", side_effect=solve):
+        initial_flags = "-p linux-64 -p osx-arm64 --skip-dependency private-linux --skip-dependency private-mac".split()
+        monkeypatch.setattr(sys, "argv", [*args, *initial_flags])
+        main()
+        initial = {
+            SKIPPED_KEY: '{"linux-64": ["private-linux"], "osx-arm64": ["private-mac"]}',
+        }
+        for path in (global_lock, sublock):
+            _assert_custom_metadata(path, initial)
+
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [*args, "-p", "linux-64", "--check-input-hash"],
+        )
+        main()
+    for path in (global_lock, sublock):
+        _assert_custom_metadata(path, {SKIPPED_KEY: '{"osx-arm64": ["private-mac"]}'})
+    assert {
+        (p["platform"], p["name"]) for p in YAML(typ="safe").load(sublock)["package"]
+    } == {
+        ("linux-64", "private-linux"),
+        ("osx-arm64", "pip"),
+    }
+
+
+def test_conda_lock_no_sources(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["unidep", "conda-lock", "-d", str(tmp_path)])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 1
+    assert "files found" in capsys.readouterr().err
 
 
 def test_remove_top_comments(tmp_path: Path) -> None:
@@ -591,7 +684,7 @@ def test_handle_missing_keys(capsys: pytest.CaptureFixture) -> None:
             locked_keys=locked_keys,
             missing_keys=missing_keys,
             locked=locked,
-            skip_dependencies=[],
+            skip_keys=(),
         )
         mock.assert_called_once()
 
@@ -615,7 +708,7 @@ def test_handle_missing_keys_adds_matching_conda_package() -> None:
     locked_keys: set[tuple[CondaPip, Platform, str]] = set()
     missing_keys: set[tuple[CondaPip, Platform, str]] = {
         ("pip", "linux-64", "msgpack"),
-        ("pip", "linux-64", "my-private"),
+        ("pip", "linux-64", "my-private[extra]"),
     }
 
     with patch(
@@ -627,7 +720,7 @@ def test_handle_missing_keys_adds_matching_conda_package() -> None:
             locked_keys=locked_keys,
             missing_keys=missing_keys,
             locked=locked,
-            skip_dependencies=["My_Private[extra]"],
+            skip_keys=dependency_name_keys(["My_Private"]),
         )
 
     assert missing_keys == set()

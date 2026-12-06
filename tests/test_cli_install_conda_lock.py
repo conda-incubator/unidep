@@ -200,7 +200,69 @@ def _write_partial_lock(lock: Path, skipped_json: object) -> None:
     YAML().dump({"metadata": {"custom_metadata": custom}, "package": []}, lock)
 
 
-@pytest.mark.parametrize("malformed", ["not-json", "{}", '[" "]', "[1]", ["pkg"], None])
+@pytest.mark.parametrize(
+    "header",
+    ["", "# Generated explicit lock\n\n# platform: linux-64\n"],
+)
+def test_install_passes_rendered_explicit_lock_to_installer(
+    partial_install: tuple[Path, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    mock_subprocess_run: Mock,
+    header: str,
+) -> None:
+    lock, args = partial_install
+    explicit = lock.with_suffix(".lock")
+    explicit.write_text(
+        f"{header}@EXPLICIT\nhttps://example.com/linux-64/zlib.tar.bz2\n",
+    )
+    args[args.index("-f") + 1] = str(explicit)
+    monkeypatch.setattr(sys, "argv", [*args, "--skip-local"])
+    main()
+    mock_subprocess_run.assert_called_once_with(
+        ["micromamba", "create", "-f", str(explicit), "--yes", "--name", "target"],
+        check=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ("manager", "locked_name"),
+    [("pip", "requests"), ("conda", "requests-conda")],
+)
+def test_install_repairs_extras_when_base_or_alternative_is_locked(
+    partial_install: tuple[Path, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    mock_subprocess_run: Mock,
+    capsys: pytest.CaptureFixture[str],
+    manager: str,
+    locked_name: str,
+) -> None:
+    lock, args = partial_install
+    lock.with_name("requirements.yaml").write_text(
+        "dependencies:\n  - conda: requests-conda\n    pip: requests[socks]\n",
+    )
+    lock.write_text(
+        'metadata:\n  custom_metadata:\n    unidep.skipped_dependencies: \'{"linux-64": ["requests"]}\'\n'
+        f"package:\n  - {{name: {locked_name}, manager: {manager}, platform: linux-64}}\n",
+    )
+    monkeypatch.setattr(sys, "argv", [*args, "--dry-run", "--skip-local", "--no-uv"])
+    main()
+    assert " -m pip install requests[socks]" in capsys.readouterr().out
+    mock_subprocess_run.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        "not-json",
+        '["pkg"]',
+        '{1: ["pkg"]}',
+        '{"linux-64": "pkg"}',
+        '{"linux-64": [" "]}',
+        '{"linux-64": [1]}',
+        ["pkg"],
+        None,
+    ],
+)
 def test_install_rejects_malformed_partial_lock(
     partial_install: tuple[Path, list[str]],
     monkeypatch: pytest.MonkeyPatch,
@@ -241,7 +303,10 @@ def test_install_omitted_conda_winner(
     source = lock.with_name("requirements.yaml")
     with source.open("a") as fp:
         fp.write("  - conda: conda-alt\n    pip: pip-alt\n")
-    _write_partial_lock(lock, json.dumps(["private-pkg", "conda-alt", "pip-alt"]))
+    _write_partial_lock(
+        lock,
+        json.dumps({"linux-64": ["private-pkg", "conda-alt", "pip-alt"]}),
+    )
     monkeypatch.setenv("PARTIAL_TOKEN", "fixture-token")
     monkeypatch.setattr(sys, "argv", [*args, "--dry-run", "--no-uv", *flag])
     if not flag or flag == ["--skip-pip"]:
@@ -272,7 +337,7 @@ def test_partial_install_preflight_and_execution_order(
     installer: str,
 ) -> None:
     lock, args = partial_install
-    _write_partial_lock(lock, '["private-pkg"]')
+    _write_partial_lock(lock, '{"linux-64": ["private-pkg"]}')
     prefix = lock.parent / "target"
     interpreter = prefix / ("python.exe" if sys.platform == "win32" else "bin/python")
     interpreter.parent.mkdir(parents=True)

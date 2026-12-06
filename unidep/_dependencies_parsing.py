@@ -36,6 +36,7 @@ from unidep.utils import (
     PathWithExtras,
     defaultdict_to_dict,
     dependency_name_key,
+    dependency_name_keys,
     is_pip_installable,
     parse_folder_or_filename,
     parse_package_str,
@@ -47,7 +48,7 @@ from unidep.utils import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Container, Iterator, Sequence
     from typing import Literal
 
 
@@ -124,7 +125,7 @@ def _parse_dependency(
     identifier: int,
     ignore_pins: list[str],
     overwrite_pins: dict[str, str | None],
-    skip_dependencies: list[str],
+    skip_keys: Container[tuple[CondaPip, str]],
 ) -> list[Spec]:
     name, pin, selector = parse_package_str(dependency)
     marker = ""
@@ -145,10 +146,7 @@ def _parse_dependency(
     return [
         Spec(name, manager, pin, identifier_hash, selector)
         for manager in managers
-        if not any(
-            dependency_name_key(name, manager) == dependency_name_key(skip, manager)
-            for skip in skip_dependencies
-        )
+        if (manager, dependency_name_key(name, manager)) not in skip_keys
     ]
 
 
@@ -762,7 +760,7 @@ def _parse_requirements_internal(
 ) -> ParsedRequirements:
     paths_with_extras = _to_path_with_extras(paths, extras)
     ignore_pins = ignore_pins or []
-    skip_dependencies = skip_dependencies or []
+    skip_keys = dependency_name_keys(skip_dependencies or ())
     overwrite_pins_map = _parse_overwrite_pins(overwrite_pins or [])
 
     loaded_data: list[_LoadedRequirementData] = []
@@ -824,7 +822,7 @@ def _parse_requirements_internal(
                 identifiers,
                 ignore_pins,
                 overwrite_pins_map,
-                skip_dependencies,
+                skip_keys,
                 optional_group=group,
                 source_file=loaded.path,
                 local_dependency_chain=loaded.local_dependency_chain,
@@ -872,7 +870,7 @@ def _add_dependencies(
     identifiers: Iterator[int],
     ignore_pins: list[str],
     overwrite_pins_map: dict[str, str | None],
-    skip_dependencies: list[str],
+    skip_keys: Container[tuple[CondaPip, str]],
     *,
     optional_group: str | None = None,
     source_file: Path,
@@ -897,7 +895,7 @@ def _add_dependencies(
                 identifier,
                 ignore_pins,
                 overwrite_pins_map,
-                skip_dependencies,
+                skip_keys,
             )
             if not specs:
                 continue
@@ -928,7 +926,7 @@ def _add_dependencies(
                     identifier,
                     ignore_pins,
                     overwrite_pins_map,
-                    skip_dependencies,
+                    skip_keys,
                 )
                 if not specs:
                     continue

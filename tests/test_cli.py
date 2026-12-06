@@ -2148,7 +2148,10 @@ def test_install_dry_run_new_conda_environment(
         assert f"{python} -m pip install" in out
 
 
-@pytest.mark.parametrize("mode", ["legacy", "repair", "omit-pip", "skip-name", "all"])
+@pytest.mark.parametrize(
+    "mode",
+    ["legacy", "other-platform", "repair", "omit-pip", "skip-name", "all"],
+)
 def test_partial_lock_dry_run_from_active_sources(
     tmp_path: Path,
     conda_cli: str,
@@ -2167,9 +2170,9 @@ def test_partial_lock_dry_run_from_active_sources(
         "  dormant:\n    - pip: dormant-pkg\n",
     )
     lock = tmp_path / "conda-lock.yml"
-    skipped = json.dumps(
-        "SOME.PKG transitive-pkg paired-pkg active-pkg on-win optional-pkg dormant-pkg not-declared".split(),
-    )
+    scope = "osx-arm64" if mode == "other-platform" else "linux-64"
+    names = "SOME.PKG transitive-pkg paired-pkg active-pkg on-win optional-pkg dormant-pkg not-declared".split()
+    skipped = json.dumps({scope: names})
     metadata = (
         "metadata: {}\n"
         if mode == "legacy"
@@ -2204,7 +2207,7 @@ def test_partial_lock_dry_run_from_active_sources(
     run.assert_not_called()
     out = capsys.readouterr().out
     assert "Creating conda environment" in out
-    if mode in {"legacy", "omit-pip"}:
+    if mode in {"legacy", "other-platform", "omit-pip"}:
         assert "Installing pip dependencies" not in out
     else:
         assert f"{conda_cli} run --name target" in out
