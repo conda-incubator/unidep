@@ -681,8 +681,9 @@ def _untouched_lock_root(
     return next(
         (
             alt
-            for req in candidate.requirements
-            if (alt := _applicable_alternative(req.alternative, platform)) is not None
+            for req in (*candidate.requirements, *candidate.competing_requirements)
+            for spec in (req.alternative, req.spec)
+            if (alt := _applicable_alternative(spec, platform)) is not None
             and is_present(alt)
         ),
         candidate.spec,

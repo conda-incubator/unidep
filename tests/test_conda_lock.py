@@ -642,30 +642,34 @@ def test_conda_lock_only_platform_scoped_bootstrap_has_parseable_dependencies(
     }
 
 
-@pytest.mark.parametrize("repeat_overwrite", [False, True])
+@pytest.mark.parametrize("mode", ["paired", "separate", "repeat-overwrite"])
 def test_partial_platform_refresh_uses_locked_manager_on_untouched_platforms(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    *,
-    repeat_overwrite: bool,
+    mode: str,
 ) -> None:
     app = tmp_path / "app"
     app.mkdir()
-    original_pin = "" if repeat_overwrite else " >=2"
+    repeat_overwrite = mode == "repeat-overwrite"
+    pip_name = "requests" if mode == "separate" else "graphviz"
+    conda_name = "requests" if mode == "separate" else "python-graphviz"
+    pip_prefix = "  - " if mode == "separate" else "    "
+    initial_pin = ">=0.20" if repeat_overwrite else ">=2"
+    source_pin = "" if repeat_overwrite else f" {initial_pin}"
     (app / "requirements.yaml").write_text(
-        f"dependencies:\n  - conda: python-graphviz\n    pip: graphviz{original_pin}\n",
+        f"dependencies:\n  - conda: {conda_name}\n{pip_prefix}pip: {pip_name}{source_pin}\n",
     )
     platforms: tuple[Platform, ...] = ("linux-64", "osx-arm64")
     mac: dict[str, object] = {
-        "name": "graphviz",
+        "name": pip_name,
         "manager": "pip",
         "platform": "osx-arm64",
         "version": "2",
         "dependencies": {},
     }
     linux_pip = dict(mac, platform="linux-64")
-    linux_conda = dict(linux_pip, name="python-graphviz", manager="conda")
+    linux_conda = dict(linux_pip, name=conda_name, manager="conda")
     linux = linux_pip if repeat_overwrite else linux_conda
     global_lock = tmp_path / "conda-lock.yml"
 
@@ -682,25 +686,27 @@ def test_partial_platform_refresh_uses_locked_manager_on_untouched_platforms(
             ["linux-64"] if check_input_hash else list(platforms)
         )
         expected: list[str | dict[str, list[str]]] = (
-            [{"pip": ["graphviz >=0.20"]}] if repeat_overwrite else ["python-graphviz"]
+            [conda_name]
+            if check_input_hash and not repeat_overwrite
+            else [{"pip": [f"{pip_name} {initial_pin}"]}]
         )
         assert data["dependencies"] == expected
         assert lock == global_lock
-        _write_fake_lock_file(lock, [mac, linux], platforms)
+        _write_fake_lock_file(
+            lock,
+            [mac, linux if check_input_hash else linux_pip],
+            platforms,
+        )
 
-    pins = (
-        ["--overwrite-pin", "graphviz>=0.20"]
-        if repeat_overwrite
-        else ["--ignore-pin", "graphviz"]
+    overwrite = (
+        ["--overwrite-pin", f"{pip_name}{initial_pin}"] if repeat_overwrite else []
     )
     argv = ["unidep", "conda-lock", "-d", str(tmp_path)]
     with patch("unidep._conda_lock._run_conda_lock", side_effect=refresh):
-        if repeat_overwrite:
-            initial = "--only-global -p linux-64 -p osx-arm64".split()
-            monkeypatch.setattr(sys, "argv", [*argv, *initial, *pins])
-            main()
-        else:
-            _write_fake_lock_file(global_lock, [mac, linux_pip], platforms)
+        initial = "--only-global -p linux-64 -p osx-arm64".split()
+        monkeypatch.setattr(sys, "argv", [*argv, *initial, *overwrite])
+        main()
+        pins = overwrite or ["--ignore-pin", pip_name]
         monkeypatch.setattr(
             sys,
             "argv",
@@ -710,7 +716,7 @@ def test_partial_platform_refresh_uses_locked_manager_on_untouched_platforms(
     data = YAML(typ="safe").load(app / "conda-lock.yml")
     assert {(p["platform"], p["manager"], p["name"]) for p in data["package"]} == {
         ("linux-64", linux["manager"], linux["name"]),
-        ("osx-arm64", "pip", "graphviz"),
+        ("osx-arm64", "pip", pip_name),
     }
     assert "Missing keys" not in capsys.readouterr().out
 

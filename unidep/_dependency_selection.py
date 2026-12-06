@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Optional, cast
 
 from packaging.specifiers import InvalidSpecifier, Specifier
@@ -48,6 +48,8 @@ class MergedSourceCandidate:
     family_keys: tuple[FamilyKey, ...]
     requirements: tuple[SourceRequirement, ...]
     declared_scopes: tuple[tuple[Platform, ...] | None, ...]
+    # Keep losing declarations without merging their pins into the winner.
+    competing_requirements: tuple[SourceRequirement, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -506,17 +508,34 @@ def _choose_by_precedence(
     return conda
 
 
+def _with_competing_requirements(
+    winner: MergedSourceCandidate,
+    *losers: MergedSourceCandidate,
+) -> MergedSourceCandidate:
+    return replace(
+        winner,
+        competing_requirements=winner.competing_requirements
+        + tuple(
+            req
+            for loser in losers
+            for req in (*loser.requirements, *loser.competing_requirements)
+        ),
+    )
+
+
 def _select_platform_candidates(
     candidates: PlatformCandidates,
 ) -> list[MergedSourceCandidate]:
     conda = candidates.conda
     if conda is None:
         return candidates.pip
+    if not candidates.pip:
+        return [conda]
     pip_winners = [
         pip for pip in candidates.pip if _choose_by_precedence(conda, pip) is pip
     ]
     if not pip_winners:
-        return [conda]
+        return [_with_competing_requirements(conda, *candidates.pip)]
     if len(pip_winners) != len(candidates.pip):
         msg = (
             f"Cannot select one installer for '{conda.normalized_name}' on "
@@ -524,7 +543,7 @@ def _select_platform_candidates(
             "both Conda and Pip. Make the sources or marker scopes consistent."
         )
         raise ValueError(msg)
-    return pip_winners
+    return [_with_competing_requirements(winner, conda) for winner in pip_winners]
 
 
 def _merge_candidate_group(
@@ -535,7 +554,12 @@ def _merge_candidate_group(
     requirements = [
         requirement for candidate in ordered for requirement in candidate.requirements
     ]
-    return _merge_source_requirements(source, requirements)
+    return replace(
+        _merge_source_requirements(source, requirements),
+        competing_requirements=tuple(
+            req for candidate in ordered for req in candidate.competing_requirements
+        ),
+    )
 
 
 def _can_reconcile_cross_source_collision(
