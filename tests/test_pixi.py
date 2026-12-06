@@ -3627,14 +3627,20 @@ def test_pixi_optional_extra_on_default_editable(
     base = data["feature"]["app"] if multi_file else data
     bare = {"path": "./app", "editable": True}
     assert base["pypi-options"]["dependency-overrides"] == {"my-lib": bare}
-    assert data["feature"][dev]["pypi-options"]["dependency-overrides"] == {
+    override_feature, *remaining = data["environments"][dev]
+    if multi_file:
+        assert remaining == ["app", "app-dev"]
+        assert data["environments"]["default"] == ["app", "other"]
+    else:
+        assert override_feature == dev
+        assert not remaining
+    options = data["feature"][override_feature]["pypi-options"]
+    assert options["dependency-overrides"] == {
         "my-lib": {**bare, "extras": ["fast"]},
     }
-    assert data["environments"][dev][0] == dev
-    assert dev not in data["environments"]["default"]
 
 
-def test_pixi_target_only_extra_is_not_widened(tmp_path: Path) -> None:
+def test_pixi_target_only_extra_omits_shared_override(tmp_path: Path) -> None:
     app = tmp_path / "app"
     _make_local_checkout(app, "my-lib")
     req = _write_file(
@@ -3650,7 +3656,34 @@ def test_pixi_target_only_extra_is_not_widened(tmp_path: Path) -> None:
     dev = data["feature"]["dev"]
     linux_deps = dev["target"]["linux-64"]["pypi-dependencies"]
     assert linux_deps["my-lib"]["extras"] == ["fast"]
+    assert data["pypi-dependencies"]["my_lib"] == {"path": "./app", "editable": True}
+    assert "pypi-options" not in data
     assert "pypi-options" not in dev
+    assert data["environments"]["dev"] == ["dev"]
+
+
+def test_pixi_implicit_default_retains_extras_with_target_pins(tmp_path: Path) -> None:
+    app = tmp_path / "app"
+    _make_local_checkout(app, "my-lib")
+    req = _write_file(
+        app / "requirements.yaml",
+        """\
+        platforms: [linux-64, osx-64]
+        dependencies:
+          - pip: my-lib[fast] ==1  # [linux]
+          - pip: my-lib[fast] ==2  # [osx]
+        """,
+    )
+    data = _generate_and_load(tmp_path / "pixi.toml", req)
+    assert "environments" not in data
+    for platform, pin in (("linux-64", "==1"), ("osx-64", "==2")):
+        spec = data["target"][platform]["pypi-dependencies"]["my-lib"]
+        assert spec == {"version": pin, "extras": ["fast"]}
+    assert data["pypi-options"]["dependency-overrides"]["my-lib"] == {
+        "path": "./app",
+        "editable": True,
+        "extras": ["fast"],
+    }
 
 
 def test_pixi_all_combines_explicit_extras_without_leaking(tmp_path: Path) -> None:
@@ -3693,8 +3726,8 @@ def test_pixi_shared_feature_does_not_extend_editable_scope(tmp_path: Path) -> N
     assert all(
         "pypi-options" not in features[name] for name in data["environments"]["app-dev"]
     )
-    first = data["environments"]["default"][0]
-    assert features[first]["pypi-options"]["dependency-overrides"]["my-lib"] == {
+    assert data["environments"]["default"] == ["app", "lib"]
+    assert features["lib"]["pypi-options"]["dependency-overrides"]["my-lib"] == {
         "path": "./lib",
         "editable": True,
         "extras": ["fast"],

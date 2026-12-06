@@ -1161,8 +1161,8 @@ pixi run <cmd>
   ```
 
 The override follows the editable dependency's root or feature scope, so transitive references can resolve to the local checkout.
-UniDep carries direct PyPI extras requested across all workspace platforms into each environment's overrides.
-uv replaces matched requirements with the override, so extras requested only transitively or only on a subset of platforms are not automatically preserved.
+UniDep carries direct PyPI extras into each environment's overrides. If those extras differ by platform, UniDep leaves out the override for that environment and keeps the editable dependency, since Pixi overrides apply to all platforms in a feature.
+uv replaces matched requirements with the override, so extras requested only transitively are not automatically preserved.
 
 In monorepo mode (multiple input files), UniDep builds feature sections per discovered project and composes environments from those features.
 
