@@ -28,12 +28,12 @@ from unidep._pixi import (
     _extract_dependencies,
     _feature_platforms_for_entries,
     _filter_targets_by_platforms,
+    _local_extras_by_path,
     _make_pip_version_spec,
     _parse_direct_requirements_for_node,
     _parse_version_build,
     _unique_env_name,
     _unique_optional_feature_name,
-    _with_unique_order_paths,
     generate_pixi_toml,
 )
 from unidep.platform_definitions import Spec
@@ -1387,6 +1387,62 @@ def test_pixi_monorepo_keeps_unmanaged_local_dependency_as_editable(
     app_editable = data["feature"]["app"]["pypi-dependencies"]["lib_pkg"]
     assert app_editable["editable"] is True
     assert app_editable["path"] == "./lib"
+
+
+@pytest.mark.parametrize("managed", [False, True])
+@pytest.mark.parametrize("multi_file", [False, True])
+def test_pixi_preserves_local_dependency_extras(
+    tmp_path: Path,
+    *,
+    managed: bool,
+    multi_file: bool,
+) -> None:
+    app_dir = tmp_path / "app"
+    app_dir.mkdir()
+    app = _write_file(
+        app_dir / "requirements.yaml",
+        """\
+        dependencies: [numpy]
+        local_dependencies: ["../lib[fast]"]
+        optional_dependencies:
+          dev: ["../lib[fast,slow]"]
+        """,
+    )
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    _write_file(
+        lib / "pyproject.toml",
+        """\
+        [build-system]
+        requires = ["setuptools"]
+        [project]
+        name = "lib"
+        [project.optional-dependencies]
+        fast = ["six"]
+        slow = ["idna"]
+        """,
+    )
+    if managed:
+        _write_file(lib / "requirements.yaml", "dependencies: []\n")
+    other = _write_file(tmp_path / "other.yaml", "dependencies: [scipy]\n")
+    roots = (app, other) if multi_file else (app,)
+    data = _generate_and_load(tmp_path / "pixi.toml", *roots)
+
+    features = data["feature"]
+    base = features["lib" if managed else "app"] if multi_file else data
+    editable = {"path": "./lib", "editable": True, "extras": ["fast"]}
+    assert base["pypi-dependencies"]["lib"] == editable
+    assert base["pypi-options"]["dependency-overrides"]["lib"] == editable
+
+    dev = "app-dev" if multi_file else "dev"
+    overrides = [
+        features[name].get("pypi-options", {}).get("dependency-overrides", {})
+        for name in data["environments"][dev]
+    ]
+    assert next(specs["lib"] for specs in overrides if "lib" in specs) == {
+        **editable,
+        "extras": ["fast", "slow"],
+    }
 
 
 def test_pixi_monorepo_optional_unmanaged_deduped_against_base(
@@ -3005,11 +3061,13 @@ def test_make_pip_version_spec_dict_with_extras() -> None:
     assert result == {"version": ">=1.0", "build": "py3*", "extras": ["extra1"]}
 
 
-def test_with_unique_order_paths_deduplicates(tmp_path: Path) -> None:
-    d = tmp_path / "a"
-    d.mkdir()
-    result = _with_unique_order_paths([d, d, d])
-    assert result == [d]
+def test_local_extras_by_path_merges_requests(tmp_path: Path) -> None:
+    project = tmp_path / "app"
+    projects = [
+        PathWithExtras(project, ["fast", "*"]),
+        PathWithExtras(project / ".." / "app", ["slow", "fast"]),
+    ]
+    assert _local_extras_by_path(projects) == {project.resolve(): {"fast", "slow"}}
 
 
 def test_add_editable_local_dependencies_checks_paths(tmp_path: Path) -> None:
@@ -3020,14 +3078,11 @@ def test_add_editable_local_dependencies_checks_paths(tmp_path: Path) -> None:
     section: dict[str, Any] = {}
     output = tmp_path / "pixi.toml"
     for _ in range(2):
-        _add_editable_local_dependencies(section, [first], output_file=output)
+        _add_editable_local_dependencies(section, {first: set()}, output_file=output)
     editable = {"path": "./first", "editable": True}
-    assert section == {
-        "pypi-dependencies": {"Pkg_Name": editable},
-        "pypi-options": {"dependency-overrides": {"pkg-name": editable}},
-    }
+    assert section == {"pypi-dependencies": {"Pkg_Name": editable}}
     with pytest.raises(ValueError, match=r"pkg-name.*\./first.*\./second"):
-        _add_editable_local_dependencies(section, [second], output_file=output)
+        _add_editable_local_dependencies(section, {second: set()}, output_file=output)
 
 
 def test_unique_optional_feature_name_double_collision() -> None:
@@ -3663,7 +3718,12 @@ def test_pixi_target_only_extra_omits_shared_override(tmp_path: Path) -> None:
     assert data["environments"]["dev"] == ["dev"]
 
 
-def test_pixi_target_registry_pins_shadow_editable(tmp_path: Path) -> None:
+@pytest.mark.parametrize("skip_optional", [False, True])
+def test_pixi_target_registry_pins_shadow_editable(
+    tmp_path: Path,
+    *,
+    skip_optional: bool,
+) -> None:
     app = tmp_path / "app"
     _make_local_checkout(app, "my-lib")
     req = _write_file(
@@ -3675,8 +3735,14 @@ def test_pixi_target_registry_pins_shadow_editable(tmp_path: Path) -> None:
           - pip: my-lib[fast] ==2  # [osx]
         """,
     )
-    data = _generate_and_load(tmp_path / "pixi.toml", req)
-    assert "environments" not in data
+    if skip_optional:
+        req.write_text(req.read_text() + "optional_dependencies: {dev: [pytest]}\n")
+    data = _generate_and_load(
+        tmp_path / "pixi.toml",
+        req,
+        skip_dependencies=["pytest"] if skip_optional else None,
+    )
+    assert data.get("environments") == ({} if skip_optional else None)
     for platform, pin in (("linux-64", "==1"), ("osx-64", "==2")):
         spec = data["target"][platform]["pypi-dependencies"]["my-lib"]
         assert spec == {"version": pin, "extras": ["fast"]}
