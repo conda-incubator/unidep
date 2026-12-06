@@ -741,7 +741,7 @@ def _check_project_local_dependencies(project_dir: Path) -> list[DoctorFinding]:
         try:
             data = _load(requirements_file, yaml)
             local_dependencies = get_local_dependencies(data)
-        except (OSError, KeyError, TypeError, ValueError) as error:
+        except (OSError, KeyError, RuntimeError, TypeError, ValueError) as error:
             findings.append(
                 DoctorFinding(
                     code="project-local-dependency-scan-failed",
