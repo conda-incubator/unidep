@@ -7,10 +7,16 @@ from typing import TYPE_CHECKING
 import pytest
 from ruamel.yaml import YAML
 
+try:
+    import tomllib
+except ImportError:  # pragma: no cover
+    import tomli as tomllib
+
 from unidep._dependencies_parsing import (
     _is_empty_git_submodule,
     _load,
     parse_requirements,
+    yaml_to_toml,
 )
 from unidep._doctor import _check_project_local_dependencies
 
@@ -100,7 +106,8 @@ def test_parse_requirements_allows_yaml_with_satisfied_requires_unidep(
             "pyproject.toml",
             """\
             [tool.unidep]
-            requires_unidep = ">=999.0"
+            requires-unidep = ">=999.0"
+            future-key = true
             dependencies = ["numpy"]
             """,
         ),
@@ -114,7 +121,7 @@ def test_parse_requirements_rejects_unsatisfied_requires_unidep(
     req_file = tmp_path / filename
     req_file.write_text(content)
 
-    with pytest.raises(RuntimeError, match=r"requires unidep >=999\.0"):
+    with pytest.raises(RuntimeError, match=r"requires unidep >=999\.0.*Upgrade unidep"):
         parse_requirements(req_file)
 
 
@@ -183,21 +190,171 @@ def test_requires_unidep_checks_version_before_future_schema(tmp_path: Path) -> 
         parse_requirements(path)
 
 
-def test_accepts_extra_config_keys_and_new_platforms(tmp_path: Path) -> None:
+def test_toml_top_level_dash_keys(tmp_path: Path) -> None:
+    path = tmp_path / "pyproject.toml"
+    path.write_text(
+        """\
+        [project]
+        dependencies = ["project-pkg"]
+        [project.optional-dependencies]
+        unrelated = ["unrelated-pkg"]
+        [tool.unidep]
+        requires-unidep = ">=3.4.1"
+        pip-indices = ["https://example.org/simple/"]
+        project-dependency-handling = "pip-only"
+        local-dependencies = [{local = "./local", use = "pypi", pypi = "local-pkg"}]
+        [tool.unidep.optional-dependencies]
+        dev-tools = ["dev-pkg"]
+        """,
+    )
+
+    parsed = parse_requirements(path, extras="*")
+
+    assert parsed.pip_indices == ("https://example.org/simple/",)
+    assert set(parsed.requirements) == {"project-pkg", "local-pkg"}
+    assert [spec.which for spec in parsed.requirements["project-pkg"]] == ["pip"]
+    assert set(parsed.optional_dependencies) == {"dev-tools"}
+    assert set(parsed.optional_dependencies["dev-tools"]) == {"dev-pkg"}
+
+
+def test_yaml_top_level_dash_keys_preserve_selectors_and_nested_keys(
+    tmp_path: Path,
+) -> None:
     path = tmp_path / "requirements.yaml"
     path.write_text(
-        "version: 1\nprefix: ./venv\ncomment: metadata\nplatforms: [win-arm64]\n"
-        "dependencies: [{conda: numpy, comment: ignored}]\n",
+        """\
+        requires-unidep: ">=3.4.1"
+        pip-indices: https://example.org/simple/
+        includes: [./unused]
+        local-dependencies: [{local: ./local, use: pypi, pypi: local-pkg}]
+        platforms: [win-arm64]
+        dependencies:
+          - base-pkg  # [linux64]
+        optional-dependencies:
+          dev-tools:
+            - conda: dev-pkg  # [osx64]
+              metadata-tag: untouched
+        """,
     )
-    parsed = parse_requirements(path)
+
+    parsed = parse_requirements(path, extras="*")
+
     assert parsed.platforms == ["win-arm64"]
-    assert set(parsed.requirements) == {"numpy"}
+    assert parsed.pip_indices == ("https://example.org/simple/",)
+    assert set(parsed.requirements) == {"base-pkg", "local-pkg"}
+    assert {spec.selector for spec in parsed.requirements["base-pkg"]} == {"linux64"}
+    assert set(parsed.optional_dependencies) == {"dev-tools"}
+    (spec,) = parsed.optional_dependencies["dev-tools"]["dev-pkg"]
+    assert spec.selector == "osx64"
+    assert tomllib.loads(yaml_to_toml(path))["tool"]["unidep"] == {
+        "requires_unidep": ">=3.4.1",
+        "pip_indices": "https://example.org/simple/",
+        "includes": ["./unused"],
+        "local_dependencies": [
+            {"local": "./local", "use": "pypi", "pypi": "local-pkg"},
+        ],
+        "platforms": ["win-arm64"],
+        "dependencies": ["base-pkg:linux64"],
+        "optional_dependencies": {
+            "dev-tools": [{"conda": "dev-pkg:osx64", "metadata-tag": "untouched"}],
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "unknown"),
+    [
+        (
+            "pyproject.toml",
+            "[tool.unidep.optional_dependency]\ndev = []\n",
+            "`optional_dependency` (did you mean `optional_dependencies`?)",
+        ),
+        (
+            "pyproject.toml",
+            '[tool.unidep]\npip-index = "https://example.org/simple/"\nincluuds = true\n',
+            "`pip-index` (did you mean `pip_indices`?), `incluuds`",
+        ),
+        (
+            "requirements.yaml",
+            "optional-dependency: {}\nproject_dependency_handling: pip-only\n",
+            "`optional-dependency` (did you mean `optional_dependencies`?), "
+            "`project_dependency_handling`",
+        ),
+    ],
+)
+def test_unknown_top_level_keys(
+    tmp_path: Path,
+    filename: str,
+    content: str,
+    unknown: str,
+) -> None:
+    path = tmp_path / filename
+    path.write_text(content)
+    location = f"`{path}`"
+    valid = (
+        "channels, dependencies, local_dependencies, name, "
+        "optional_dependencies, pip_indices, platforms, "
+    )
+    if filename == "pyproject.toml":
+        location = f"`[tool.unidep]` of {location}"
+        valid += "project_dependency_handling, "
+    with pytest.raises(ValueError, match="Unknown key") as error:
+        parse_requirements(path)
+    assert str(error.value) == (
+        f"Unknown key(s) {unknown} in {location}. Valid keys: {valid}requires_unidep."
+    )
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "key"),
+    [
+        (
+            "requirements.yaml",
+            "optional_dependencies: {}\noptional-dependencies: {}\n",
+            "optional_dependencies",
+        ),
+        (
+            "pyproject.toml",
+            '[tool.unidep]\nrequires_unidep = ">=999.0"\nrequires-unidep = ">=3.4.1"\n',
+            "requires_unidep",
+        ),
+    ],
+)
+def test_colliding_top_level_keys(
+    tmp_path: Path,
+    filename: str,
+    content: str,
+    key: str,
+) -> None:
+    path = tmp_path / filename
+    path.write_text(content)
+    with pytest.raises(ValueError, match="both normalize") as error:
+        parse_requirements(path)
+    assert f"`{key}` and `{key.replace('_', '-')}`" in str(error.value)
+    assert str(path) in str(error.value)
+    if filename == "pyproject.toml":
+        assert "`[tool.unidep]`" in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("filename", "content"),
+    [("requirements.yaml", "{}\n"), ("pyproject.toml", "[tool.unidep]\n")],
+)
+def test_accepts_empty_config(tmp_path: Path, filename: str, content: str) -> None:
+    path = tmp_path / filename
+    path.write_text(content)
+    data = _load(path, YAML(typ="rt"))
+    assert type(data) is dict
+    assert data == {}
 
 
 @pytest.mark.parametrize(
     ("filename", "content", "expected"),
     [
+        ("requirements.yaml", "", "configuration"),
+        ("requirements.yaml", "null\n", "configuration"),
         ("requirements.yaml", "[]\n", "configuration"),
+        ("requirements.yaml", "123: foo\n", "configuration key 123"),
         ("requirements.yaml", "optional_dependencies: []\n", "optional_dependencies"),
         ("requirements.yaml", "dependencies: {conda: numpy}\n", "dependencies"),
         ("requirements.yaml", "local_dependencies: 7\n", "local_dependencies"),
@@ -210,6 +367,7 @@ def test_accepts_extra_config_keys_and_new_platforms(tmp_path: Path) -> None:
             "optional_dependencies",
         ),
         ("pyproject.toml", "[tool]\nunidep = []\n", "configuration"),
+        ("pyproject.toml", '[tool]\nunidep = "bad"\n', "configuration"),
         ("pyproject.toml", "tool = []\n", "[tool]"),
         ("pyproject.toml", "project = []\n[tool.unidep]\n", "[project]"),
         (
@@ -259,3 +417,15 @@ def test_doctor_reports_invalid_optional_dependencies_mapping(tmp_path: Path) ->
     assert finding.details is not None
     assert "`optional_dependencies`" in finding.details
     assert str(path) in finding.details
+
+
+def test_doctor_reports_unsatisfied_requires_unidep(tmp_path: Path) -> None:
+    path = tmp_path / "pyproject.toml"
+    path.write_text('[tool.unidep]\nrequires-unidep = ">=999.0"\nfuture-key = true\n')
+
+    (finding,) = _check_project_local_dependencies(tmp_path)
+
+    assert finding.code == "project-local-dependency-scan-failed"
+    assert finding.details is not None
+    assert str(path) in finding.details
+    assert "Upgrade unidep" in finding.details

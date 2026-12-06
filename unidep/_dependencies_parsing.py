@@ -11,6 +11,7 @@ import os
 import sys
 from collections import defaultdict
 from collections.abc import Mapping
+from difflib import get_close_matches
 from itertools import count
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
@@ -255,9 +256,60 @@ def _require_config_type(value: object, expected: type, field: str, path: Path) 
         raise ValueError(msg)  # noqa: TRY004 - Invalid configuration content.
 
 
-def _validate_config(data: dict[str, Any], path: Path) -> None:
+def _normalize_config(data: object, path: Path) -> dict[str, Any]:
     _require_config_type(data, Mapping, "UniDep configuration", path)
-    _check_requires_unidep(data, path)
+    is_toml = path.suffix == ".toml"
+    location = f"`[tool.unidep]` of `{path}`" if is_toml else f"`{path}`"
+
+    normalized: dict[str, Any] = {}
+    original_keys: dict[str, str] = {}
+    for key, value in cast("Mapping[object, Any]", data).items():
+        if not isinstance(key, str):
+            msg = f"UniDep configuration key {key!r} in {location} must be a string."
+            raise ValueError(msg)  # noqa: TRY004 - Invalid configuration content.
+        canonical = key.replace("-", "_")
+        if canonical in original_keys:
+            msg = (
+                f"Keys `{original_keys[canonical]}` and `{key}` in {location} "
+                f"both normalize to `{canonical}`."
+            )
+            raise ValueError(msg)
+        original_keys[canonical] = key
+        normalized[canonical] = value  # Keep YAML's nested containers and comments.
+
+    _check_requires_unidep(normalized, path)
+    allowed_keys = {
+        "channels",
+        "dependencies",
+        "includes",
+        "local_dependencies",
+        "name",
+        "optional_dependencies",
+        "pip_indices",
+        "platforms",
+        "requires_unidep",
+    }
+    if is_toml:
+        allowed_keys.add("project_dependency_handling")
+    unknown_keys = [key for key in normalized if key not in allowed_keys]
+    if unknown_keys:
+        documented_keys = sorted(allowed_keys - {"includes"})
+        descriptions = []
+        for key in unknown_keys:
+            description = f"`{original_keys[key]}`"
+            matches = get_close_matches(key, documented_keys, n=1)
+            if matches:
+                description += f" (did you mean `{matches[0]}`?)"
+            descriptions.append(description)
+        msg = (
+            f"Unknown key(s) {', '.join(descriptions)} in {location}. "
+            f"Valid keys: {', '.join(documented_keys)}."
+        )
+        raise ValueError(msg)
+    return normalized
+
+
+def _validate_config(data: dict[str, Any], path: Path) -> None:
     for key in (
         "channels",
         "dependencies",
@@ -280,30 +332,32 @@ def _validate_config(data: dict[str, Any], path: Path) -> None:
 
 @functools.lru_cache
 def _load(p: Path, yaml: YAML) -> dict[str, Any]:
-    project_dependencies: list[str] = []
+    pyproject = None
     if p.suffix == ".toml":
         with p.open("rb") as f:
             pyproject = tomllib.load(f)
-        project = pyproject.get("project", {})
-        _require_config_type(project, Mapping, "`[project]`", p)
-        project_dependencies = project.get("dependencies", [])
-        _require_config_type(project_dependencies, list, "`[project].dependencies`", p)
         tool = pyproject.get("tool", {})
         _require_config_type(tool, Mapping, "`[tool]`", p)
         data = tool["unidep"]
     else:
         with p.open() as f:
             data = yaml.load(f)
-    _validate_config(data, p)
-    if data.get("optional_dependencies") is None:
-        data.pop("optional_dependencies", None)
-    if project_dependencies:
-        _add_project_dependencies(
-            project_dependencies,
-            data.setdefault("dependencies", []),
-            data.get("project_dependency_handling", "ignore"),
-        )
-    return data
+    normalized = _normalize_config(data, p)
+    _validate_config(normalized, p)
+    if normalized.get("optional_dependencies") is None:
+        normalized.pop("optional_dependencies", None)
+    if pyproject is not None:
+        project = pyproject.get("project", {})
+        _require_config_type(project, Mapping, "`[project]`", p)
+        project_dependencies = project.get("dependencies", [])
+        _require_config_type(project_dependencies, list, "`[project].dependencies`", p)
+        if project_dependencies:
+            _add_project_dependencies(
+                project_dependencies,
+                normalized.setdefault("dependencies", []),
+                normalized.get("project_dependency_handling", "ignore"),
+            )
+    return normalized
 
 
 def _add_project_dependencies(

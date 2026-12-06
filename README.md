@@ -173,6 +173,8 @@ Both files contain the following keys:
 - **pip_indices** (Optional): List of custom pip index URLs for private or alternative package repositories.
 - **requires_unidep** (Optional): Version specifier for the `unidep` version required to parse the file.
 
+You can use hyphens (`-`) instead of underscores (`_`) in top-level keys (e.g., `optional-dependencies`), and unknown top-level keys raise an error.
+
 Whether you use a `requirements.yaml` or `pyproject.toml` file, the same information can be specified in either.
 Choose the format that works best for your project.
 
