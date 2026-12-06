@@ -39,8 +39,9 @@ from unidep._dependencies_parsing import (
 from unidep._doctor import run_doctor_command
 from unidep._pip_indices import (
     MissingPipIndexEnvironmentVariablesError,
-    build_pip_index_arguments,
+    _validate_pip_indices_env_vars,
     format_command_for_display,
+    prepare_pip_index_arguments,
     redact_command_for_exception,
 )
 from unidep._pixi import generate_pixi_toml
@@ -65,6 +66,7 @@ from unidep.utils import (
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from unidep._pip_indices import PipIndexArguments
     from unidep.utils import PathWithExtras
 
 try:  # pragma: no cover
@@ -711,13 +713,10 @@ def _parse_args() -> argparse.Namespace:  # noqa: PLR0915
     # Subparser for the 'pip' and 'conda' command
     help_str = "Get the {} requirements for the current platform only."
     help_example = (
-        " Example usage: `unidep {which} --file folder1 --file"
-        " folder2/requirements.yaml --separator ' ' --platform linux-64` to"
-        " extract all the {which} dependencies specific to the linux-64 platform. Note"
-        " that the `--file` argument can be used multiple times to specify multiple"
-        f" {_DEP_FILES}"
-        " files and that --file can also be a folder that contains"
-        f" a {_DEP_FILES} file."
+        " Example usage: `unidep {which} --file folder1"
+        " --separator ' ' --platform linux-64` to extract {which} dependencies"
+        " specific to the linux-64 platform. `--file` can be a file or a folder"
+        f" that contains a {_DEP_FILES} file."
     )
     parser_pip = subparsers.add_parser(
         "pip",
@@ -728,7 +727,9 @@ def _parse_args() -> argparse.Namespace:  # noqa: PLR0915
     parser_conda = subparsers.add_parser(
         "conda",
         help=help_str.format("conda"),
-        description=help_str.format("conda") + help_example.format(which="conda"),
+        description=help_str.format("conda")
+        + help_example.format(which="conda")
+        + " Repeat `--file` for multiple files or `--platform` for multiple platforms.",
         formatter_class=_HelpFormatter,
     )
     for sub_parser in [parser_pip, parser_conda]:
@@ -791,6 +792,10 @@ def _parse_args() -> argparse.Namespace:  # noqa: PLR0915
 
     if args.command is None:  # pragma: no cover
         parser.print_help()
+        sys.exit(1)
+
+    if args.command == "pip" and len(args.file) > 1:
+        print("❌ `unidep pip` accepts at most one `--file`.", file=sys.stderr)
         sys.exit(1)
 
     if "file" in args:
@@ -901,7 +906,9 @@ def _maybe_exe(conda_executable: CondaExecutable) -> str:
         )
         return os.path.normpath(_find_windows_path(conda_executable))
     executable = _get_conda_executable(conda_executable)
-    assert executable is not None
+    if executable is None:
+        print(f"❌ Conda executable `{conda_executable}` not found.", file=sys.stderr)
+        sys.exit(1)
     return executable
 
 
@@ -1055,6 +1062,8 @@ def _maybe_create_conda_env_args(
     conda_executable: CondaExecutable,
     conda_env_name: str | None,
     conda_env_prefix: Path | None,
+    *,
+    dry_run: bool = False,
 ) -> list[str]:
     if not conda_env_name and not conda_env_prefix:
         return []
@@ -1067,18 +1076,27 @@ def _maybe_create_conda_env_args(
             raise_if_not_found=False,
         )
         if prefix is None:
-            _create_conda_environment(conda_executable, *conda_env_args)
+            _create_conda_environment(
+                conda_executable,
+                *conda_env_args,
+                dry_run=dry_run,
+            )
     elif conda_env_prefix:
         conda_env_args = ["--prefix", str(conda_env_prefix)]
         if not conda_env_prefix.exists():
-            _create_conda_environment(conda_executable, *conda_env_args)
+            _create_conda_environment(
+                conda_executable,
+                *conda_env_args,
+                dry_run=dry_run,
+            )
     return conda_env_args
 
 
 def _create_conda_environment(
     conda_executable: CondaExecutable,
     *args: str,
-) -> None:  # pragma: no cover
+    dry_run: bool = False,
+) -> None:
     """Create an empty conda environment."""
     conda_command = [_maybe_exe(conda_executable), "create", "--yes", *args]
     print_phase("Creating empty conda environment")
@@ -1086,26 +1104,48 @@ def _create_conda_environment(
         "Creating empty conda environment",
         " ".join(conda_command),
     )
-    subprocess.run(conda_command, check=True)
+    if not dry_run:
+        subprocess.run(conda_command, check=True)
 
 
 def _python_executable(
     conda_executable: CondaExecutable | None,
     conda_env_name: str | None,
     conda_env_prefix: Path | None,
+    *,
+    dry_run: bool = False,
 ) -> str:
     """Get the Python executable to use for a conda environment."""
-    if conda_env_name is None and conda_env_prefix is None:
-        return sys.executable
     if conda_env_name:
-        assert conda_executable is not None
-        conda_env_prefix = _conda_env_name_to_prefix(conda_executable, conda_env_name)
-    assert conda_env_prefix is not None
+        if conda_executable is None and not dry_run:
+            print(
+                "❌ A conda executable is required to look up an environment by name.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        conda_env_prefix = (
+            _conda_env_name_to_prefix(
+                conda_executable,
+                conda_env_name,
+                raise_if_not_found=not dry_run,
+            )
+            if conda_executable is not None
+            else None
+        )
+        if conda_env_prefix is None:
+            conda_env_prefix = Path(f"<conda-env:{conda_env_name}>")
+    elif conda_env_prefix is None:
+        return sys.executable
     if platform.system() == "Windows":  # pragma: no cover
         python_executable = conda_env_prefix / "python.exe"
     else:
         python_executable = conda_env_prefix / "bin" / "python"
-    assert python_executable.exists()
+    if not dry_run and not python_executable.exists():
+        print(
+            f"❌ Python executable not found at `{python_executable}`.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     return str(python_executable)
 
 
@@ -1116,11 +1156,23 @@ def _use_uv(no_uv: bool) -> bool:  # noqa: FBT001
     return shutil.which("uv") is not None
 
 
-def _run_with_redacted_command(command: Sequence[str | Path]) -> None:
+def _run_pip_install(
+    installer: Sequence[str],
+    arguments: Sequence[str],
+    *,
+    index_args: PipIndexArguments,
+    label: str,
+    dry_run: bool,
+) -> None:
+    display_command = [*installer, *index_args.display, *arguments]
+    print_phase(label)
+    print_command(label, format_command_for_display(display_command))
+    if dry_run:
+        return
     try:
-        subprocess.run(command, check=True)
+        subprocess.run([*installer, *index_args.installer, *arguments], check=True)
     except subprocess.CalledProcessError as exc:
-        exc.cmd = redact_command_for_exception(exc.cmd)
+        exc.cmd = redact_command_for_exception(display_command)
         raise
 
 
@@ -1153,39 +1205,24 @@ def _pip_install_local(
     python_executable: str,
     conda_run: list[str],
     no_uv: bool,
-    pip_indices: Sequence[str] | None = None,
+    index_args: PipIndexArguments,
     flags: list[str] | None = None,
-) -> None:  # pragma: no cover
-    index_args = build_pip_index_arguments(pip_indices or [])
+) -> None:
     if _use_uv(no_uv):
-        pip_command = [
-            *conda_run,
-            "uv",
-            "pip",
-            "install",
-            "--python",
-            python_executable,
-            *index_args,
-        ]
+        installer = [*conda_run, "uv", "pip", "install", "--python", python_executable]
     else:
-        pip_command = [
-            *conda_run,
-            python_executable,
-            "-m",
-            "pip",
-            "install",
-            *index_args,
-        ]
-
-    if flags:
-        pip_command.extend(flags)
-
-    pip_command.extend(_pip_install_local_arguments(folders, editable=editable))
-
-    print_phase("Installing project")
-    print_command("Installing project", format_command_for_display(pip_command))
-    if not dry_run:
-        _run_with_redacted_command(pip_command)
+        installer = [*conda_run, python_executable, "-m", "pip", "install"]
+    arguments = [
+        *(flags or []),
+        *_pip_install_local_arguments(folders, editable=editable),
+    ]
+    _run_pip_install(
+        installer,
+        arguments,
+        index_args=index_args,
+        label="Installing project",
+        dry_run=dry_run,
+    )
 
 
 def _collect_installable_local_paths(
@@ -1293,19 +1330,7 @@ def _install_command(  # noqa: PLR0912, PLR0915
     )
     if not conda_executable:  # None or empty string
         conda_executable = _maybe_conda_executable()
-    if conda_lock_file:  # As late as possible to error out early in previous steps
-        assert conda_executable is not None
-        _create_env_from_lock(
-            conda_lock_file,
-            conda_executable,
-            conda_env_name=conda_env_name,
-            conda_env_prefix=conda_env_prefix,
-            dry_run=dry_run,
-            verbose=verbose,
-        )
-        no_dependencies = True  # Assume the lock file has all dependencies
-
-    if no_dependencies:
+    if no_dependencies or conda_lock_file:  # Assume the lock has all dependencies
         skip_pip = True
         skip_conda = True
 
@@ -1316,16 +1341,44 @@ def _install_command(  # noqa: PLR0912, PLR0915
             paths_with_extras,
             verbose=verbose,
         )
+    install_pip_dependencies = bool(env_spec.pip) and not skip_pip
+    needs_python = install_pip_dependencies or bool(local_paths.all_paths)
+    index_args = prepare_pip_index_arguments(
+        env_spec.pip_indices if needs_python else (),
+        dry_run=dry_run,
+    )
+    if conda_lock_file:
+        if conda_executable is None:
+            print(
+                "❌ A conda executable is required with `--conda-lock-file`.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        _create_env_from_lock(
+            conda_lock_file,
+            conda_executable,
+            conda_env_name=conda_env_name,
+            conda_env_prefix=conda_env_prefix,
+            dry_run=dry_run,
+            verbose=verbose,
+        )
+
     conda_dependencies = _conda_dependencies_with_required_pip(
         env_spec.conda,
-        has_pip_dependencies=bool(env_spec.pip) and not skip_pip,
+        has_pip_dependencies=install_pip_dependencies,
         has_local_install_targets=bool(local_paths.all_paths),
         skip_conda=skip_conda,
         conda_executable=conda_executable,
     )
 
     if conda_dependencies and not skip_conda:
-        assert conda_executable is not None
+        if conda_executable is None:
+            print(
+                "❌ A conda executable is required to install conda dependencies."
+                " Use `--skip-conda` to skip them.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
         channel_args = ["--override-channels"] if env_spec.channels else []
         for channel in env_spec.channels:
             channel_args.extend(["--channel", channel])
@@ -1333,6 +1386,7 @@ def _install_command(  # noqa: PLR0912, PLR0915
             conda_executable,
             conda_env_name,
             conda_env_prefix,
+            dry_run=dry_run,
         )
         conda_command = [
             _maybe_exe(conda_executable),
@@ -1352,14 +1406,16 @@ def _install_command(  # noqa: PLR0912, PLR0915
         )
         if not dry_run:  # pragma: no cover
             subprocess.run((*conda_command, *conda_dependencies), check=True)
-    python_executable = _python_executable(
-        conda_executable,
-        conda_env_name,
-        conda_env_prefix,
-    )
-    if env_spec.pip and not skip_pip:
+    if needs_python:
+        python_executable = _python_executable(
+            conda_executable,
+            conda_env_name,
+            conda_env_prefix,
+            dry_run=dry_run,
+        )
         conda_run = _maybe_conda_run(conda_executable, conda_env_name, conda_env_prefix)
-        index_args = build_pip_index_arguments(env_spec.pip_indices)
+
+    if install_pip_dependencies:
         use_uv = _use_uv(no_uv)
         # uv resolves the whole command up front. Local dependencies must be
         # direct requirements here; the later --no-deps editable install is too
@@ -1369,44 +1425,28 @@ def _install_command(  # noqa: PLR0912, PLR0915
             editable=True,
         )
         if use_uv:
-            pip_command = [
+            installer = [
                 *conda_run,
                 "uv",
                 "pip",
                 "install",
                 "--python",
                 python_executable,
-                *index_args,
-                *local_dependency_args,
-                *env_spec.pip,
             ]
         else:
-            pip_command = [
-                *conda_run,
-                python_executable,
-                "-m",
-                "pip",
-                "install",
-                *index_args,
-                *env_spec.pip,
-            ]
-        print_phase("Installing pip dependencies")
-        print_command(
-            "Installing pip dependencies",
-            format_command_for_display(pip_command),
+            installer = [*conda_run, python_executable, "-m", "pip", "install"]
+        _run_pip_install(
+            installer,
+            [*local_dependency_args, *env_spec.pip],
+            index_args=index_args,
+            label="Installing pip dependencies",
+            dry_run=dry_run,
         )
-        if not dry_run:  # pragma: no cover
-            _run_with_redacted_command(pip_command)
 
     if local_paths.all_paths:
         pip_flags = ["--no-deps"]  # we just ran pip/conda install, so skip
         if verbose:
             pip_flags.append("--verbose")
-        conda_run = _maybe_conda_run(
-            conda_executable,
-            conda_env_name,
-            conda_env_prefix,
-        )
         _pip_install_local(
             *sorted(local_paths.all_paths),
             editable=editable,
@@ -1414,7 +1454,7 @@ def _install_command(  # noqa: PLR0912, PLR0915
             python_executable=python_executable,
             flags=pip_flags,
             no_uv=no_uv,
-            pip_indices=env_spec.pip_indices,
+            index_args=index_args,
             conda_run=conda_run,
         )
 
@@ -1480,11 +1520,18 @@ def _maybe_conda_run(
     if not conda_executable:  # None or empty string
         return []
     if conda_env_name is None and conda_env_prefix is None:
-        if not os.getenv("CONDA_PREFIX") and not os.getenv("MAMBA_ROOT_PREFIX"):
-            # Conda/mamba/micromamba might be installed but not in PATH
-            return []
         exe = Path(sys.executable)
         conda_prefix = exe.parent if os.name == "nt" else exe.parent.parent
+        if active_prefix := os.getenv("CONDA_PREFIX"):
+            in_conda_env = conda_prefix.resolve() == Path(active_prefix).resolve()
+        elif mamba_root := os.getenv("MAMBA_ROOT_PREFIX"):
+            in_conda_env = (
+                conda_prefix / "conda-meta"
+            ).is_dir() or conda_prefix.resolve() == Path(mamba_root).resolve()
+        else:
+            in_conda_env = False
+        if not in_conda_env:
+            return []
         env_args = ["--prefix", str(conda_prefix)]
     elif conda_env_name:
         env_args = ["--name", conda_env_name]
@@ -1609,6 +1656,7 @@ def _merge_command(
     verbose: bool,
     optional_dependencies: list[str] | None = None,
     all_optional_dependencies: bool = False,
+    validate_pip_indices: bool = False,
 ) -> None:  # pragma: no cover
     # When using stdout, suppress verbose output
     verbose = verbose and not stdout
@@ -1656,6 +1704,8 @@ def _merge_command(
         platforms,
         selector=selector,
     )
+    if validate_pip_indices and env_spec.pip:
+        _validate_pip_indices_env_vars(env_spec.pip_indices)
     output_file = None if stdout else output
     write_conda_environment_file(env_spec, output_file, name, verbose=verbose)
     if output_file:
@@ -1729,6 +1779,13 @@ def _pip_compile_command(
     extra_flags: list[str],
     output_file: Path | None = None,
 ) -> None:
+    if extra_flags and extra_flags[0] != "--":
+        print(
+            "❌ Separate extra flags with `--` for `unidep pip-compile`.",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
     if importlib.util.find_spec("piptools") is None:  # pragma: no cover
         print(
             "❌ Could not import `pip-tools` module."
@@ -1759,7 +1816,6 @@ def _pip_compile_command(
         f.write("\n".join(python_deps))
     print("✅ Generated `requirements.in` file.")
     if extra_flags:
-        assert extra_flags[0] == "--"
         extra_flags = extra_flags[1:]
         if verbose:
             print(f"📝 Extra flags for `pip-compile`: {extra_flags}")
@@ -1868,7 +1924,6 @@ def _pip_subcommand(
     separator: str,
 ) -> str:  # pragma: no cover
     platforms = platforms or [identify_current_platform()]
-    assert len(file) <= 1
     path = file[0] if file else Path()
     deps = get_python_dependencies(
         path,
@@ -1888,6 +1943,15 @@ def _pip_subcommand(
 def _main() -> None:  # noqa: PLR0912
     """Main entry point for the command-line tool."""
     args = _parse_args()
+
+    if (
+        args.command in ("install", "install-all")
+        and not args.skip_conda
+        and not args.dry_run
+        and args.conda_env_name is None
+        and args.conda_env_prefix is None
+    ):
+        _check_conda_prefix()
 
     if args.command == "merge":  # pragma: no cover
         _merge_command(
@@ -1944,10 +2008,14 @@ def _main() -> None:  # noqa: PLR0912
             print(msg)
             sys.exit(1)
 
-        print(escape_unicode(args.separator).join(env_spec.conda))  # type: ignore[arg-type]
+        conda_deps = (
+            dep
+            if isinstance(dep, str)
+            else " ".join(f"{sel}: {pkg}" for sel, pkg in dep.items())
+            for dep in env_spec.conda
+        )
+        print(escape_unicode(args.separator).join(conda_deps))
     elif args.command == "install":
-        if args.conda_env_name is None and args.conda_env_prefix is None:
-            _check_conda_prefix()
         _install_command(
             *(args.files or [Path()]),
             conda_executable=args.conda_executable,
@@ -1967,8 +2035,6 @@ def _main() -> None:  # noqa: PLR0912
             verbose=args.verbose,
         )
     elif args.command == "install-all":
-        if args.conda_env_name is None and args.conda_env_prefix is None:
-            _check_conda_prefix()
         _install_all_command(
             conda_executable=args.conda_executable,
             conda_env_name=args.conda_env_name,
