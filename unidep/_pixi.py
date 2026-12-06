@@ -398,7 +398,9 @@ def _discover_local_dependency_graph(
             base_dir=root.path.parent,
             overrides=overrides,
         ):
-            nodes, unmanaged = _walk_local_scope(root, dependencies, yaml, overrides)
+            # A project behind an optional group must not affect other scopes.
+            scope = overrides if group is None else overrides.copy()
+            nodes, unmanaged = _walk_local_scope(root, dependencies, yaml, scope)
             discovered.update(dict.fromkeys(nodes))
             if group is None or group in selected_groups:
                 required.extend(nodes)

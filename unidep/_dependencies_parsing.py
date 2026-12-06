@@ -735,7 +735,6 @@ def _parse_requirements_internal(
 
     if identifiers is None:
         identifiers = count()
-    emitted_fallbacks: set[tuple[Path, str | None, str]] = set()
     for loaded in loaded_data:
         data = loaded.data
         if loaded.include_base:
@@ -744,7 +743,7 @@ def _parse_requirements_internal(
                 if index not in pip_indices:
                     pip_indices.append(index)
             platforms.update(data.get("platforms", []))
-        for group, deps in _requirement_sequences(loaded, emitted_fallbacks):
+        for group, deps in _requirement_sequences(loaded):
             target_specs = requirements
             target_entries = dependency_entries
             if group is not None and not loaded.is_nested:
@@ -783,20 +782,11 @@ def _parse_requirements_internal(
 
 def _requirement_sequences(
     loaded: _LoadedRequirementData,
-    emitted_fallbacks: set[tuple[Path, str | None, str]],
 ) -> Iterator[tuple[str | None, Sequence[str | dict[str, str]]]]:
-    """Yield original dependency lists and previously unseen PyPI fallbacks."""
+    """Yield original dependency lists and PyPI fallbacks."""
     if loaded.include_base:
         yield None, loaded.data.get("dependencies", [])
-    for group, deps in loaded.pypi_dependencies.items():
-        destination = None if loaded.is_nested else group
-        new_fallbacks = []
-        for fallback in deps:
-            key = (loaded.path.resolve(), destination, fallback["pip"])
-            if key not in emitted_fallbacks:
-                emitted_fallbacks.add(key)
-                new_fallbacks.append(fallback)
-        yield group, new_fallbacks
+    yield from loaded.pypi_dependencies.items()
     yield from loaded.optional_groups.items()
 
 

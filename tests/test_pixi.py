@@ -3704,6 +3704,26 @@ def test_pixi_unmanaged_transitive_local_dependencies_stay_in_their_scope(
     assert dev_packages == {"base_pkg", "dev_pkg"}
 
 
+def test_pixi_optional_local_override_does_not_leak_to_other_roots(
+    tmp_path: Path,
+) -> None:
+    app, other = _setup_app_lib_other(tmp_path, "- ../lib\n")
+    child = tmp_path / "lib" / "requirements.yaml"
+    child.write_text(
+        child.read_text() + "local_dependencies: [{local: ../vendor, use: skip}]\n",
+    )
+    other.write_text(other.read_text() + "local_dependencies: [../vendor]\n")
+    (tmp_path / "vendor").mkdir()
+    _write_file(
+        tmp_path / "vendor" / "requirements.yaml",
+        "dependencies: [vendor-runtime]\n",
+    )
+
+    data = _generate_and_load(tmp_path / "pixi.toml", app, other)
+    assert set(data["environments"]["default"]) == {"app", "other", "vendor"}
+    assert set(data["environments"]["app-dev"]) == {"app", "lib"}
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 def test_pixi_base_override_applies_to_other_roots_regardless_of_order(
     tmp_path: Path,
