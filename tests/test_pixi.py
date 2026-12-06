@@ -20,7 +20,6 @@ from unidep._conflicts import VersionConflictError
 from unidep._dependencies_parsing import DependencyEntry, DependencyOrigin
 from unidep._pixi import (
     _add_single_file_optional_environments,
-    _collect_transitive_nodes,
     _derive_feature_names,
     _discover_local_dependency_graph,
     _editable_dependency_path,
@@ -2680,13 +2679,21 @@ def test_parse_direct_requirements_for_node_extras(
     assert parsed.optional_dependencies == {}
 
 
-def test_collect_transitive_nodes_deduplicates_seen_nodes(tmp_path: Path) -> None:
-    """Transitive collection should skip already-seen nodes in cyclic graphs."""
-    req_a = PathWithExtras(tmp_path / "a" / "requirements.yaml", [])
-    req_b = PathWithExtras(tmp_path / "b" / "requirements.yaml", [])
-    graph = {req_a: [req_b, req_b], req_b: [req_a]}
-    collected = _collect_transitive_nodes(req_a, graph)
-    assert collected == [req_b, req_a]
+def test_pixi_local_scope_deduplicates_nodes_in_cycles(tmp_path: Path) -> None:
+    """A scope walk visits each node once and does not include its own root."""
+    for directory in ("a", "b"):
+        (tmp_path / directory).mkdir()
+    req_a = _write_file(
+        tmp_path / "a" / "requirements.yaml",
+        "local_dependencies: [../b, ../b]\n",
+    )
+    req_b = _write_file(
+        tmp_path / "b" / "requirements.yaml",
+        "local_dependencies: [../a]\n",
+    )
+    graph = _discover_local_dependency_graph([req_a])
+    assert graph.discovered == [PathWithExtras(req_a, []), PathWithExtras(req_b, [])]
+    assert graph.graph == {PathWithExtras(req_a, []): [PathWithExtras(req_b, [])]}
 
 
 def test_pixi_with_build_string(tmp_path: Path) -> None:
@@ -3695,11 +3702,13 @@ def test_pixi_selected_root_extra_cannot_skip_base_local_dependency(
     assert "lib" in data["environments"]["default"]
 
 
-@pytest.mark.parametrize("other_needs_vendor", [False, True])
-def test_pixi_child_inherits_selected_extra_override_without_leaking_to_other_root(
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("select_extra", [False, True])
+def test_pixi_shared_child_keeps_reachability_per_root_scope(
     tmp_path: Path,
     *,
-    other_needs_vendor: bool,
+    reverse: bool,
+    select_extra: bool,
 ) -> None:
     app, other = _setup_app_lib_other(
         tmp_path,
@@ -3707,21 +3716,69 @@ def test_pixi_child_inherits_selected_extra_override_without_leaking_to_other_ro
     )
     child = tmp_path / "lib" / "requirements.yaml"
     child.write_text(child.read_text() + "local_dependencies: [../vendor]\n")
-    (tmp_path / "vendor").mkdir()
-    vendor = _write_file(
+    other.write_text(other.read_text() + "local_dependencies: [../lib]\n")
+    vendor = tmp_path / "vendor"
+    vendor.mkdir()
+    _write_file(
+        vendor / "setup.py",
+        "from setuptools import setup; setup(name='vendor')\n",
+    )
+    _write_file(
         tmp_path / "vendor" / "requirements.yaml",
-        "dependencies: [zlib]\n",
+        "dependencies: [vendor-runtime]\n",
     )
-    if other_needs_vendor:
-        other.write_text(other.read_text() + "local_dependencies: [../vendor]\n")
 
-    app = Path(f"{app}[dev]")
-    graph = _discover_local_dependency_graph([app, other]).graph
-    assert not graph[PathWithExtras(child, [])]
-    assert graph[PathWithExtras(other, [])] == (
-        [PathWithExtras(vendor, [])] if other_needs_vendor else []
+    paths = (Path(f"{app}[dev]") if select_extra else app, other)
+    if reverse:
+        paths = paths[::-1]
+    data = _generate_and_load(tmp_path / "pixi.toml", *paths)
+    environments = data["environments"]
+    assert set(environments["default"]) == {"app", "lib", "other", "vendor"}
+    if not select_extra:
+        assert set(environments["app-dev"]) == {"app", "lib"}
+
+    single = _generate_and_load(tmp_path / "pixi.toml", Path(f"{app}[dev]"))
+    assert set(single["dependencies"]) == {"pandas", "numpy"}
+    assert "vendor" not in single.get("pypi-dependencies", {})
+
+
+@pytest.mark.parametrize("multi_file", [False, True])
+def test_pixi_unmanaged_transitive_local_dependencies_stay_in_their_scope(
+    tmp_path: Path,
+    *,
+    multi_file: bool,
+) -> None:
+    app, other = _setup_app_lib_other(tmp_path, "- ../lib\n")
+    (tmp_path / "base").mkdir()
+    app.write_text(app.read_text() + "local_dependencies: [../base]\n")
+    _write_file(
+        tmp_path / "base" / "requirements.yaml",
+        "local_dependencies: [../base-pkg]\n",
     )
-    data = _generate_and_load(tmp_path / "pixi.toml", app, other)
-    default = data["environments"]["default"]
-    assert {"app", "lib", "other"}.issubset(default)
-    assert ("vendor" in default) == other_needs_vendor
+    child = tmp_path / "lib" / "requirements.yaml"
+    child.write_text(child.read_text() + "local_dependencies: [../dev-pkg]\n")
+    for package in ("base-pkg", "dev-pkg"):
+        (tmp_path / package).mkdir()
+        _write_file(
+            tmp_path / package / "setup.py",
+            f"from setuptools import setup\nsetup(name='{package}')\n",
+        )
+    paths = (app, other) if multi_file else (app,)
+    data = _generate_and_load(tmp_path / "pixi.toml", *paths)
+    if multi_file:
+        by_feature = data["feature"]
+        base_packages = {
+            name
+            for feature in data["environments"]["default"]
+            for name in by_feature[feature].get("pypi-dependencies", {})
+        }
+        dev_packages = {
+            name
+            for feature in data["environments"]["app-dev"]
+            for name in by_feature[feature].get("pypi-dependencies", {})
+        }
+    else:
+        base_packages = set(data["pypi-dependencies"])
+        dev_packages = base_packages | set(data["feature"]["dev"]["pypi-dependencies"])
+    assert base_packages == {"base_pkg"}
+    assert dev_packages == {"base_pkg", "dev_pkg"}

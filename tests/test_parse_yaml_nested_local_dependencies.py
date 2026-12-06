@@ -512,3 +512,76 @@ def test_nested_extra_keeps_base_local_dependency(tmp_path: Path, use: str) -> N
     assert parse_local_dependencies(root, check_pip_installable=False) == {
         tmp_path: sorted(expected_paths),
     }
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_shared_child_is_traversed_under_both_root_override_scopes(
+    tmp_path: Path,
+    *,
+    reverse: bool,
+) -> None:
+    for name in ("app", "other", "lib", "vendor"):
+        (tmp_path / name).mkdir()
+    app = tmp_path / "app" / "requirements.yaml"
+    app.write_text(
+        "optional_dependencies:\n  dev: [../lib, {local: ../vendor, use: skip}]\n",
+    )
+    other = tmp_path / "other" / "requirements.yaml"
+    other.write_text("local_dependencies: [../lib]\n")
+    (tmp_path / "lib" / "requirements.yaml").write_text(
+        "dependencies: [lib-runtime]\nlocal_dependencies: [../vendor]\n",
+    )
+    (tmp_path / "vendor" / "requirements.yaml").write_text(
+        "dependencies: [vendor-runtime]\n",
+    )
+    paths = (Path(f"{app}[dev]"), other)
+    if reverse:
+        paths = paths[::-1]
+
+    requirements = parse_requirements(*paths)
+    assert {
+        entry.conda.name for entry in requirements.dependency_entries if entry.conda
+    } == {
+        "lib-runtime",
+        "vendor-runtime",
+    }
+    assert len(requirements.dependency_entries) == 2
+    assert parse_local_dependencies(*paths, check_pip_installable=False) == {
+        app.parent: [tmp_path / "lib"],
+        other.parent: [tmp_path / "lib", tmp_path / "vendor"],
+    }
+
+
+def test_shared_child_revisits_selected_groups_and_emits_fallback_once(
+    tmp_path: Path,
+) -> None:
+    for name in ("lib", "vendor"):
+        (tmp_path / name).mkdir()
+    (tmp_path / "lib" / "requirements.yaml").write_text(
+        "dependencies: [lib-runtime]\noptional_dependencies: {full: [../vendor]}\n",
+    )
+    (tmp_path / "vendor" / "requirements.yaml").write_text(
+        "dependencies: [vendor-runtime]\n",
+    )
+    root = tmp_path / "requirements.yaml"
+    root.write_text(
+        textwrap.dedent("""\
+        optional_dependencies:
+          a-skip: ['./lib[full]', {local: ./vendor, use: skip}]
+          b-local: ['./lib[full]']
+          c-remote: ['./lib[full]', {local: ./vendor, use: pypi, pypi: remote-vendor>=2}]
+          d-remote: ['./lib[full]', {local: ./vendor, use: pypi, pypi: remote-vendor>=2},
+                     {local: ./unused, use: skip}]
+        """),
+    )
+    selected = Path(f"{root}[*]")
+    parsed = parse_requirements(selected)
+    assert set(parsed.requirements) == {
+        "lib-runtime",
+        "vendor-runtime",
+        "remote-vendor",
+    }
+    assert [spec.which for spec in parsed.requirements["remote-vendor"]] == ["pip"]
+    assert parse_local_dependencies(selected, check_pip_installable=False) == {
+        tmp_path: [tmp_path / "lib", tmp_path / "vendor"],
+    }

@@ -41,7 +41,10 @@ from unidep.utils import (
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
-    from typing import Literal
+    from typing import Literal, Optional
+
+    _OverrideKey = frozenset[tuple[Path, str, Optional[str]]]
+    _TraversalKey = tuple[Path, Optional[str], _OverrideKey]
 
 
 if sys.version_info >= (3, 11):
@@ -468,6 +471,7 @@ def _update_data_structures(
     path_with_extras: PathWithExtras,
     loaded_data: list[_LoadedRequirementData],
     seen: dict[Path, set[str]],
+    traversed: set[_TraversalKey],
     yaml: YAML,
     is_nested: bool,
     local_dependency_overrides: dict[Path, LocalDependency],
@@ -484,14 +488,13 @@ def _update_data_structures(
     resolved = path.resolve()
     include_base = resolved not in seen
     seen_groups = seen.setdefault(resolved, set())
+    emitted_optional_groups = optional_groups
     if is_nested:
-        optional_groups = {
+        emitted_optional_groups = {
             group: deps
             for group, deps in optional_groups.items()
             if group not in seen_groups
         }
-        if not include_base and not optional_groups:
-            return  # Base and selected extras already visited (including cycles).
         seen_groups.update(optional_groups)
     pypi_dependencies: dict[str | None, list[dict[str, str]]] = {}
     loaded_data.append(
@@ -501,7 +504,7 @@ def _update_data_structures(
             local_dependency_chain,
             include_base,
             is_nested,
-            optional_groups,
+            emitted_optional_groups,
             pypi_dependencies,
         ),
     )
@@ -511,13 +514,17 @@ def _update_data_structures(
         optional_groups,
         base_dir=path.parent,
         overrides=local_dependency_overrides,
-        include_base=include_base,
     ):
         if root_local_scopes is not None:
             root_local_scopes[group] = _LocalDependencyScope(
                 scope.dependencies,
                 scope.overrides.copy(),
             )
+        # Emitting this file's own specs and walking its local edges are separate:
+        # a different override scope can expose edges even in an already-seen file.
+        key = (resolved, group, _override_key(scope.overrides))
+        new_scope = key not in traversed
+        traversed.add(key)
         for effective_local_dep in scope.dependencies:
             if effective_local_dep.use == "pypi":
                 assert effective_local_dep.pypi is not None
@@ -525,7 +532,8 @@ def _update_data_structures(
                     {"pip": effective_local_dep.pypi},
                 )
             elif (
-                effective_local_dep.use == "local"
+                new_scope
+                and effective_local_dep.use == "local"
                 and include_local_dependencies
                 and (group is None or root_local_scopes is None)
             ):
@@ -534,6 +542,7 @@ def _update_data_structures(
                     path=path,
                     loaded_data=loaded_data,
                     seen=seen,
+                    traversed=traversed,
                     yaml=yaml,
                     local_dependency_overrides=scope.overrides,
                     local_dependency_chain=(*local_dependency_chain, resolved),
@@ -612,16 +621,20 @@ def _effective_local_dependencies(
     ]
 
 
+def _override_key(overrides: dict[Path, LocalDependency]) -> _OverrideKey:
+    """Snapshot the resolved overrides that can affect a dependency walk."""
+    return frozenset((path, dep.use, dep.pypi) for path, dep in overrides.items())
+
+
 def _scoped_local_dependencies(
     data: dict[str, Any],
     optional_groups: dict[str, list[Any]],
     *,
     base_dir: Path,
     overrides: dict[Path, LocalDependency],
-    include_base: bool = True,
 ) -> Iterator[tuple[str | None, _LocalDependencyScope]]:
     """Resolve the base first, isolating each extra's local overrides."""
-    base = get_local_dependencies(data) if include_base else []
+    base = get_local_dependencies(data)
     yield (
         None,
         _LocalDependencyScope(
@@ -650,6 +663,7 @@ def _add_local_dependencies(
     path: Path,
     loaded_data: list[_LoadedRequirementData],
     seen: dict[Path, set[str]],
+    traversed: set[_TraversalKey],
     yaml: YAML,
     local_dependency_overrides: dict[Path, LocalDependency],
     local_dependency_chain: tuple[Path, ...] = (),
@@ -676,6 +690,7 @@ def _add_local_dependencies(
         path_with_extras=requirements_dep_file,
         loaded_data=loaded_data,  # modified in place
         seen=seen,  # modified in place
+        traversed=traversed,
         yaml=yaml,
         verbose=verbose,
         is_nested=True,
@@ -749,6 +764,7 @@ def _parse_requirements_internal(
 
     loaded_data: list[_LoadedRequirementData] = []
     seen: dict[Path, set[str]] = {}
+    traversed: set[_TraversalKey] = set()
     local_dependency_overrides = dict(inherited_local_overrides or {})
     yaml = YAML(typ="rt")  # Might be unused if all are TOML files
     for path_with_extras in paths_with_extras:
@@ -756,6 +772,7 @@ def _parse_requirements_internal(
             path_with_extras=path_with_extras,
             loaded_data=loaded_data,  # modified in place
             seen=seen,  # modified in place
+            traversed=traversed,
             yaml=yaml,
             verbose=verbose,
             is_nested=False,
@@ -777,6 +794,7 @@ def _parse_requirements_internal(
 
     if identifiers is None:
         identifiers = count()
+    emitted_fallbacks: set[tuple[Path, str | None, str]] = set()
     for loaded in loaded_data:
         data = loaded.data
         if loaded.include_base:
@@ -785,13 +803,7 @@ def _parse_requirements_internal(
                 if index not in pip_indices:
                     pip_indices.append(index)
             platforms.update(data.get("platforms", []))
-        base_dependencies = data.get("dependencies", []) if loaded.include_base else []
-        sequences: list[tuple[str | None, Sequence[str | dict[str, str]]]] = [
-            (None, base_dependencies),
-            *loaded.pypi_dependencies.items(),
-        ]
-        sequences.extend(loaded.optional_groups.items())
-        for group, deps in sequences:
+        for group, deps in _requirement_sequences(loaded, emitted_fallbacks):
             target_specs = requirements
             target_entries = dependency_entries
             if group is not None and not loaded.is_nested:
@@ -826,6 +838,25 @@ def _parse_requirements_internal(
         defaultdict_to_dict(optional_dependency_entries),
         tuple(pip_indices),
     )
+
+
+def _requirement_sequences(
+    loaded: _LoadedRequirementData,
+    emitted_fallbacks: set[tuple[Path, str | None, str]],
+) -> Iterator[tuple[str | None, Sequence[str | dict[str, str]]]]:
+    """Yield original dependency lists and previously unseen PyPI fallbacks."""
+    if loaded.include_base:
+        yield None, loaded.data.get("dependencies", [])
+    for group, deps in loaded.pypi_dependencies.items():
+        destination = None if loaded.is_nested else group
+        new_fallbacks = []
+        for fallback in deps:
+            key = (loaded.path.resolve(), destination, fallback["pip"])
+            if key not in emitted_fallbacks:
+                emitted_fallbacks.add(key)
+                new_fallbacks.append(fallback)
+        yield group, new_fallbacks
+    yield from loaded.optional_groups.items()
 
 
 def _str_is_path_like(s: str) -> bool:
@@ -962,7 +993,7 @@ parse_yaml_requirements = parse_requirements
 def _extract_local_dependencies(  # noqa: PLR0912
     path_with_extras: PathWithExtras,
     base_path: Path,
-    processed: set[PathWithExtras],
+    processed: set[tuple[PathWithExtras, _OverrideKey]],
     dependencies: dict[str, set[str]],
     *,
     check_pip_installable: bool = True,
@@ -971,7 +1002,7 @@ def _extract_local_dependencies(  # noqa: PLR0912
     warn_non_managed: bool = True,
     local_dependency_overrides: dict[Path, LocalDependency],
 ) -> None:
-    key = path_with_extras.resolved()
+    key = (path_with_extras.resolved(), _override_key(local_dependency_overrides))
     if key in processed:
         return
     processed.add(key)

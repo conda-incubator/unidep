@@ -15,6 +15,7 @@ from ruamel.yaml import YAML
 from unidep._dependencies_parsing import (
     DependencyEntry,
     _load,
+    _override_key,
     _scoped_local_dependencies,
     _selected_optional_groups,
     _try_parse_local_dependency_requirement_file,
@@ -35,7 +36,7 @@ from unidep.utils import (
 if TYPE_CHECKING:
     from typing import Optional, Union
 
-    from unidep._dependencies_parsing import ParsedRequirements
+    from unidep._dependencies_parsing import ParsedRequirements, _LocalDependencyScope
     from unidep.platform_definitions import Spec
 
     if sys.version_info >= (3, 10):
@@ -315,94 +316,98 @@ class LocalDependencyGraph(NamedTuple):
     optional_group_unmanaged_graph: dict[PathWithExtras, dict[str, list[Path]]]
 
 
+def _walk_local_scope(
+    root: PathWithExtras,
+    root_scope: _LocalDependencyScope,
+    yaml: YAML,
+) -> tuple[list[PathWithExtras], list[Path]]:
+    """Collect reachable managed and unmanaged projects in one override scope."""
+    queue: deque[tuple[PathWithExtras, dict[Path, LocalDependency]]] = deque()
+    nodes: dict[PathWithExtras, None] = {}
+    unmanaged_nodes: dict[Path, None] = {}
+    scope_seen = {(root, _override_key(root_scope.overrides))}
+
+    def _enqueue(node: PathWithExtras, scope: _LocalDependencyScope) -> None:
+        for dep in scope.dependencies:
+            if dep.use != "local":
+                continue
+            target = _try_parse_local_dependency_requirement_file(
+                base_dir=node.path.parent,
+                local_dependency=dep.local,
+            )
+            if target is not None:
+                queue.append((target.canonicalized(), scope.overrides))
+            elif unmanaged := _unmanaged_installable_local_project_dir(
+                base_dir=node.path.parent,
+                local_dependency=dep.local,
+            ):
+                unmanaged_nodes[unmanaged] = None
+
+    _enqueue(root, root_scope)
+    while queue:
+        node, overrides = queue.popleft()
+        key = (node, _override_key(overrides))
+        if key in scope_seen:
+            continue
+        scope_seen.add(key)
+        if node != root:
+            nodes[node] = None
+        data = _load(node.path, yaml)
+        for _, scope in _scoped_local_dependencies(
+            data,
+            _selected_optional_groups(data, node.extras),
+            base_dir=node.path.parent,
+            overrides=overrides,
+        ):
+            _enqueue(node, scope)
+    return list(nodes), list(unmanaged_nodes)
+
+
 def _discover_local_dependency_graph(
     requirements_files: Sequence[Path],
 ) -> LocalDependencyGraph:
-    """Discover requirement files reachable via local_dependencies.
-
-    Returns:
-        - Root requirement files (the user-provided inputs).
-        - All discovered requirement files (roots + reachable local deps).
-        - A direct dependency graph between discovered requirement files.
-        - Optional-group local dependency edges for root files.
-        - Direct unmanaged installable local dependencies for each node.
-        - Optional-group unmanaged installable local dependencies for root files.
-
-    """
+    """Collect transitive local dependencies separately for each root and extra."""
     yaml = YAML(typ="rt")
     local_dependency_overrides: dict[Path, LocalDependency] = {}
-
     roots = [
         parse_folder_or_filename(req_file).canonicalized()
         for req_file in requirements_files
     ]
-    discovered: list[PathWithExtras] = []
+    discovered = dict.fromkeys(roots)
     graph: dict[PathWithExtras, list[PathWithExtras]] = {}
     optional_group_graph: dict[PathWithExtras, dict[str, list[PathWithExtras]]] = {}
     unmanaged_local_graph: dict[PathWithExtras, list[Path]] = {}
     optional_group_unmanaged_graph: dict[PathWithExtras, dict[str, list[Path]]] = {}
-    seen: set[PathWithExtras] = set()
-    roots_set = set(roots)
-    queue = deque((root, local_dependency_overrides) for root in roots)
 
-    while queue:
-        node, node_overrides = queue.popleft()
-        if node in seen:
-            continue
-        seen.add(node)
-        discovered.append(node)
-
-        data = _load(node.path, yaml)
-        selected_groups = _selected_optional_groups(data, node.extras)
-        is_root = node in roots_set
-        scoped_dependencies = _scoped_local_dependencies(
+    for root in roots:
+        data = _load(root.path, yaml)
+        selected_groups = _selected_optional_groups(data, root.extras)
+        required: list[PathWithExtras] = []
+        required_unmanaged: list[Path] = []
+        for group, scope in _scoped_local_dependencies(
             data,
-            data.get("optional_dependencies", {}) if is_root else selected_groups,
-            base_dir=node.path.parent,
-            overrides=node_overrides,
-        )
-        direct_nodes: list[PathWithExtras] = []
-        direct_unmanaged_nodes: list[Path] = []
-        for group, scope in scoped_dependencies:
-            nodes: list[PathWithExtras] = []
-            unmanaged_nodes: list[Path] = []
-            for dep in scope.dependencies:
-                if dep.use != "local":
-                    continue
-                requirements_dep_file = _try_parse_local_dependency_requirement_file(
-                    base_dir=node.path.parent,
-                    local_dependency=dep.local,
-                )
-                if requirements_dep_file is None:
-                    unmanaged_dir = _unmanaged_installable_local_project_dir(
-                        base_dir=node.path.parent,
-                        local_dependency=dep.local,
-                    )
-                    if unmanaged_dir is not None:
-                        unmanaged_nodes.append(unmanaged_dir)
-                    continue
-                child = requirements_dep_file.canonicalized()
-                nodes.append(child)
-                if child not in seen:
-                    queue.append((child, scope.overrides))
+            data.get("optional_dependencies", {}),
+            base_dir=root.path.parent,
+            overrides=local_dependency_overrides,
+        ):
+            nodes, unmanaged = _walk_local_scope(root, scope, yaml)
+            discovered.update(dict.fromkeys(nodes))
             if group is None or group in selected_groups:
-                direct_nodes.extend(nodes)
-                direct_unmanaged_nodes.extend(unmanaged_nodes)
+                required.extend(nodes)
+                required_unmanaged.extend(unmanaged)
             else:
                 if nodes:
-                    optional_group_graph.setdefault(node, {})[group] = list(
-                        dict.fromkeys(nodes),
+                    optional_group_graph.setdefault(root, {})[group] = nodes
+                if unmanaged:
+                    optional_group_unmanaged_graph.setdefault(root, {})[group] = (
+                        unmanaged
                     )
-                if unmanaged_nodes:
-                    optional_group_unmanaged_graph.setdefault(node, {})[group] = list(
-                        dict.fromkeys(unmanaged_nodes),
-                    )
-        graph[node] = list(dict.fromkeys(direct_nodes))
-        unmanaged_local_graph[node] = list(dict.fromkeys(direct_unmanaged_nodes))
+        graph[root] = list(dict.fromkeys(required))
+        unmanaged_local_graph[root] = list(dict.fromkeys(required_unmanaged))
 
     return LocalDependencyGraph(
         roots=roots,
-        discovered=discovered,
+        discovered=list(discovered),
         graph=graph,
         optional_group_graph=optional_group_graph,
         unmanaged_local_graph=unmanaged_local_graph,
@@ -465,26 +470,6 @@ def _parse_direct_requirements_for_node(
         dependency_entries=merged_entries,
         optional_dependency_entries={},
     )
-
-
-def _collect_transitive_nodes(
-    node: PathWithExtras,
-    graph: dict[PathWithExtras, list[PathWithExtras]],
-) -> list[PathWithExtras]:
-    """Collect transitive local dependency nodes in deterministic order."""
-    collected: list[PathWithExtras] = []
-    seen: set[PathWithExtras] = set()
-    queue = deque(graph.get(node, []))
-
-    while queue:
-        current = queue.popleft()
-        if current in seen:
-            continue
-        seen.add(current)
-        collected.append(current)
-        queue.extend(graph.get(current, []))
-
-    return collected
 
 
 def _with_unique_order(items: list[str]) -> list[str]:
@@ -682,28 +667,10 @@ def _process_single_file_optional_groups(
             group_name,
             [],
         )
-        seen_optional_nodes: set[PathWithExtras] = set()
-        for optional_local_node in optional_local_nodes:
-            for candidate_node in [
-                optional_local_node,
-                *(
-                    _collect_transitive_nodes(
-                        optional_local_node,
-                        dep_graph.graph,
-                    )
-                ),
-            ]:
-                if candidate_node in seen_optional_nodes:
-                    continue
-                seen_optional_nodes.add(candidate_node)
-                optional_project_dir = _project_dir_from_requirement_file(
-                    candidate_node.path,
-                )
-                if is_pip_installable(optional_project_dir):
-                    optional_group_projects.append(optional_project_dir)
-                optional_group_projects.extend(
-                    dep_graph.unmanaged_local_graph.get(candidate_node, []),
-                )
+        for local_node in optional_local_nodes:
+            project_dir = _project_dir_from_requirement_file(local_node.path)
+            if is_pip_installable(project_dir):
+                optional_group_projects.append(project_dir)
         _add_editable_local_dependencies(
             feature,
             optional_group_projects,
@@ -772,14 +739,11 @@ def _generate_single_file_pixi(
 
     # Collect editable packages from the root project and required local deps
     # only (NOT optional-only local deps, which belong in optional features).
-    required_nodes = set(_collect_transitive_nodes(root_node, dep_graph.graph))
     req_dir = _project_dir_from_requirement_file(req_file)
     local_editable_projects: list[Path] = []
     if is_pip_installable(req_dir):
         local_editable_projects.append(req_dir)
-    for node in dep_graph.discovered:
-        if node == root_node or node not in required_nodes:
-            continue
+    for node in dep_graph.graph[root_node]:
         node_project_dir = _project_dir_from_requirement_file(node.path)
         should_add_editable = node.path.name in {
             "requirements.yaml",
@@ -787,8 +751,7 @@ def _generate_single_file_pixi(
         }
         if should_add_editable and is_pip_installable(node_project_dir):
             local_editable_projects.append(node_project_dir)
-        local_editable_projects.extend(dep_graph.unmanaged_local_graph.get(node, []))
-    local_editable_projects.extend(dep_graph.unmanaged_local_graph.get(root_node, []))
+    local_editable_projects.extend(dep_graph.unmanaged_local_graph[root_node])
     _add_editable_local_dependencies(
         pixi_data,
         local_editable_projects,
@@ -847,7 +810,6 @@ def _generate_multi_file_pixi(  # noqa: PLR0912, C901, PLR0915
     root_nodes_set = set(dep_graph.roots)
     parsed_by_node: dict[PathWithExtras, ParsedRequirements] = {}
     global_declared_platforms: set[Platform] = set()
-    base_feature_nodes: dict[str, PathWithExtras] = {}
     optional_feature_parents: dict[str, str] = {}
     optional_feature_has_feature: dict[str, bool] = {}
     optional_feature_local_nodes: dict[str, list[PathWithExtras]] = {}
@@ -911,9 +873,6 @@ def _generate_multi_file_pixi(  # noqa: PLR0912, C901, PLR0915
 
         if feature:  # Only add non-empty features
             pixi_data["feature"][feature_name] = feature
-        # Always track the node so transitive deps are computed even when
-        # the root itself has no direct dependencies (aggregator pattern).
-        base_feature_nodes[feature_name] = node
 
         if node not in root_nodes_set:
             continue
@@ -1001,17 +960,14 @@ def _generate_multi_file_pixi(  # noqa: PLR0912, C901, PLR0915
 
     # Create environments
     if pixi_data["feature"]:
-        transitive_features: dict[str, list[str]] = {}
-        for feature_name, node in base_feature_nodes.items():
-            dep_features = [
-                feature_name_by_node[dep_node]
-                for dep_node in _collect_transitive_nodes(
-                    node,
-                    dep_graph.graph,
-                )
-                if feature_name_by_node.get(dep_node) in pixi_data["feature"]
+        transitive_features = {
+            feature_name_by_node[root]: [
+                feature_name_by_node[node]
+                for node in nodes
+                if feature_name_by_node[node] in pixi_data["feature"]
             ]
-            transitive_features[feature_name] = _with_unique_order(dep_features)
+            for root, nodes in dep_graph.graph.items()
+        }
 
         default_features: list[str] = []
         for root_node in dep_graph.roots:
@@ -1041,9 +997,6 @@ def _generate_multi_file_pixi(  # noqa: PLR0912, C901, PLR0915
                 # Include the local node's own feature if it's non-empty.
                 if local_feature in pixi_data["feature"]:
                     env_features.append(local_feature)
-                # Always traverse transitive deps even when the local node
-                # itself is empty (aggregator pattern).
-                env_features.extend(transitive_features.get(local_feature, []))
             pixi_data["environments"][env_name] = _with_unique_order(env_features)
 
     return _PixiGenerationResult(
