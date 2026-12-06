@@ -36,6 +36,7 @@ from unidep._conda_lock import (
     conda_lock_command,
     read_lock_exclusions,
 )
+from unidep._conflicts import extract_version_operator
 from unidep._dependencies_parsing import (
     DependencyEntry,
     _load,
@@ -1300,6 +1301,39 @@ def _conda_dependencies_with_required_pip(
     return dependencies
 
 
+def _locked_version_satisfies(versions: set[str], required: Spec) -> bool:
+    pin = required.pin or ""
+    if required.which == "pip":
+        pin, _ = split_pip_marker(pin)
+    elif pin == "*":
+        pin = ""
+    if not pin:
+        return True
+
+    tokens = []
+    for constraint in pin.split(","):
+        token = constraint.strip()
+        operator = extract_version_operator(token)
+        if operator == "=":
+            version = token[1:].strip()
+            if required.which == "conda":  # Conda's single '=' is a prefix.
+                version = f"{version.removesuffix('.*')}.*"
+            token = f"=={version}"
+        elif not operator and required.which == "conda":
+            token = f"=={token}"
+        tokens.append(token)
+    try:
+        specifiers = SpecifierSet(",".join(tokens))
+    except InvalidSpecifier:
+        # Version data alone cannot prove build or channel constraints.
+        return False
+    for version in versions:
+        with suppress(InvalidVersion):
+            if specifiers.contains(Version(version), prereleases=True):
+                return True
+    return False
+
+
 def plan_lock_repair(
     entries: list[DependencyEntry],
     platform: Platform,
@@ -1316,28 +1350,7 @@ def plan_lock_repair(
         versions = exclusions.locked.get(
             (spec.which, dependency_name_key(spec.name, spec.which)),
         )
-        if not versions or required.which == "conda":
-            return bool(versions)
-        pin, _ = split_pip_marker(required.pin or "")
-        if not pin:
-            return True
-        tokens = (token.strip() for token in pin.split(","))
-        try:
-            specifiers = SpecifierSet(
-                ",".join(
-                    f"={token}"
-                    if token.startswith("=") and not token.startswith("==")
-                    else token
-                    for token in tokens
-                ),
-            )
-        except InvalidSpecifier:
-            return False
-        for version in versions:
-            with suppress(InvalidVersion):
-                if specifiers.contains(Version(version), prereleases=True):
-                    return True
-        return False
+        return bool(versions and _locked_version_satisfies(versions, required))
 
     allowlist = dependency_name_keys(exclusions.skipped)
     pip_specs = []
@@ -1416,7 +1429,7 @@ def _install_command(  # noqa: PLR0912, PLR0915
         )
         if unsupported:
             msg = (
-                f"Partial lock omits Conda dependencies on {target}: "
+                f"Partial lock does not satisfy Conda dependencies on {target}: "
                 f"{', '.join(unsupported)}. Regenerate the lock without those "
                 "exclusions or pass `--skip-conda` or `--skip-dependency NAME`."
             )

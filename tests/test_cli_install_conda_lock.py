@@ -289,6 +289,56 @@ def test_install_checks_locked_version_for_a_pinned_pip_requirement(
 
 
 @pytest.mark.parametrize(
+    ("pin", "version", "satisfied"),
+    [
+        (">=2", "1.26.4", False),
+        (">=2, <3", "2.1.0", True),
+        ("=2.1", "2.1.5", True),
+        ("2.1", "2.1.5", False),
+        (">=2 py312_*", "2.1.0", False),
+        ("[channel=conda-forge]", "2.1.0", False),
+        (">=2", "2.1.0_custom", False),
+        ("", "2.1.0_custom", True),
+        ("*", "2.1.0_custom", True),
+    ],
+)
+def test_install_checks_locked_version_for_deferred_conda_requirement(
+    partial_install: tuple[Path, list[str]],
+    monkeypatch: pytest.MonkeyPatch,
+    mock_subprocess_run: Mock,
+    capsys: pytest.CaptureFixture[str],
+    pin: str,
+    version: str,
+    *,
+    satisfied: bool,
+) -> None:
+    lock, args = partial_install
+    lock.with_name("requirements.yaml").write_text(
+        f"dependencies:\n  - conda: numpy {pin}\n",
+    )
+    lock.write_text(
+        'metadata:\n  custom_metadata:\n    unidep.skipped_dependencies: \'{"linux-64": ["numpy"]}\'\n'
+        f"package:\n  - {{name: numpy, manager: conda, platform: linux-64, version: '{version}'}}\n",
+    )
+    monkeypatch.setattr(sys, "argv", [*args, "--skip-local"])
+    if satisfied:
+        main()
+        mock_subprocess_run.assert_called_once_with(
+            ["micromamba", "create", "-f", str(lock), "--yes", "--name", "target"],
+            check=True,
+        )
+    else:
+        with pytest.raises(SystemExit) as exc:
+            main()
+        assert exc.value.code == 1
+        assert (
+            "does not satisfy Conda dependencies on linux-64: numpy"
+            in capsys.readouterr().err
+        )
+        mock_subprocess_run.assert_not_called()
+
+
+@pytest.mark.parametrize(
     "malformed",
     [
         "not-json",

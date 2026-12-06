@@ -209,7 +209,10 @@ dependencies:
     with YAML(typ="safe") as yaml, tmp_env.open() as f:
         data = yaml.load(f)
     assert data["platforms"] == ["linux-64"]
-    assert data["dependencies"] == (["pip"] if skip else [{"pip": ["cuda-toolkit"]}])
+    expected: list[str | dict[str, list[str]]] = (
+        ["pip"] if skip else [{"pip": ["cuda-toolkit"]}]
+    )
+    assert data["dependencies"] == expected
     _assert_custom_metadata(
         lock,
         {SKIPPED_KEY: json.dumps({"linux-64": skip})} if skip else None,
@@ -590,7 +593,7 @@ def test_partial_platform_refresh_preserves_other_exclusions(
         assert check_input_hash == (len(platforms) == 1)
         runtime = "python" if check_input_hash else "old-runtime"
         pip = {"name": "pip", "manager": "conda", "version": "25.0", "dependencies": {}}
-        packages = [
+        packages: list[dict[str, object]] = [
             {**pip, "platform": "linux-64"},
             {**pip, "platform": "osx-arm64", "dependencies": {runtime: ""}},
             {**pip, "platform": "osx-arm64", "name": runtime},
