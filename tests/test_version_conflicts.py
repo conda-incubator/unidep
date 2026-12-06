@@ -198,6 +198,7 @@ def test_extract_version_operator_strips_whitespace() -> None:
     "pinnings",
     [
         ["=1.26", ">=2"],
+        ["=1.26.*", ">=2"],
         ["=1.26", ">=1.27"],
         ["=1.26", ">=1.27rc1"],
         ["=1.26", "<1.25"],

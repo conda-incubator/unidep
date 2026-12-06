@@ -283,7 +283,7 @@ def _check_pinning_bounds(
         (pin, *_parse_pinning(pin)) for pin in pinnings if not pin.startswith("=")
     ]
     if conda_prefix is not None and constraints:
-        prefix = conda_prefix[1:]
+        prefix = conda_prefix[1:].removesuffix(".*")
         if all(part.isdecimal() for part in prefix.split(".")):
             head, _, last = prefix.rpartition(".")
             next_prefix = f"{head}.{int(last) + 1}" if head else str(int(last) + 1)
