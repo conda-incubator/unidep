@@ -17,12 +17,9 @@ _ENV_VAR_PATTERN = re.compile(
     r"\$(?:\{(?P<braced>[A-Za-z_][A-Za-z0-9_]*)\}|(?P<plain>[A-Za-z_][A-Za-z0-9_]*))",
 )
 
-_HTTP_URL_PATTERN = re.compile(
-    r"((?:git\+)?https?://)([^/?#\s]+)([^#\s]*)",
-    re.IGNORECASE,
-)
-_STANDALONE_USERINFO_URL = re.compile(
-    r"((?:git\+)?https?://)[^/?#]+@([^@/?#\s]+(?:[/?#]\S*)?)",
+_HTTP_URL_PATTERN = re.compile(r"(?:git\+)?https?://[^/?#\s]+[^#\s]*", re.IGNORECASE)
+_HTTP_URL_ARG_PREFIX = re.compile(
+    r"(?:--[\w-]+=)?(?=(?:git\+)?https?://)",
     re.IGNORECASE,
 )
 _SENSITIVE_QUERY_PARAMS = {
@@ -104,46 +101,50 @@ def build_pip_index_arguments(
     return args
 
 
+def _redact_userinfo(authority: str) -> str:
+    _, at, host = authority.rpartition("@")
+    return f"***@{host}" if at and host else authority
+
+
+def _redact_query(query: str) -> str:
+    parts = query.split("&")
+    for i, part in enumerate(parts):
+        key, equals, _value = part.partition("=")
+        if equals and unquote_plus(key).lower() in _SENSITIVE_QUERY_PARAMS:
+            parts[i] = f"{key}=***"
+    return "&".join(parts)
+
+
+def _redact_http_url(url: str) -> str:
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        # Even a malformed host should not prevent masking credentials.
+        scheme, separator, rest = url.partition("://")
+        authority, *suffix = re.split(r"([/?#])", rest, maxsplit=1)
+        resource, hashmark, fragment = "".join(suffix).partition("#")
+        path, question, query = resource.partition("?")
+        return (
+            f"{scheme}{separator}{_redact_userinfo(authority)}"
+            f"{path}{question}{_redact_query(query)}{hashmark}{fragment}"
+        )
+    authority = _redact_userinfo(parsed.netloc)
+    query = _redact_query(parsed.query)
+    if authority == parsed.netloc and query == parsed.query:
+        return url
+    return urlunsplit(parsed._replace(netloc=authority, query=query))
+
+
+def _redact_embedded_urls(value: str) -> str:
+    return _HTTP_URL_PATTERN.sub(lambda match: _redact_http_url(match.group()), value)
+
+
 def _redact_url_credentials(value: str) -> str:
-    """Redact userinfo and sensitive query values in embedded HTTP(S) URLs."""
-
-    def redact_url(match: re.Match[str]) -> str:
-        scheme, authority, suffix = match.groups()
-        _, at, host = authority.rpartition("@")
-        if at and host:
-            authority = f"***@{host}"
-
-        path, question, query = suffix.partition("?")
-        query_parts = query.split("&")
-        for i, part in enumerate(query_parts):
-            key, equals, _value = part.partition("=")
-            if equals and unquote_plus(key).lower() in _SENSITIVE_QUERY_PARAMS:
-                query_parts[i] = f"{key}=***"
-        return f"{scheme}{authority}{path}{question}{'&'.join(query_parts)}"
-
-    # A standalone URL may contain whitespace in its userinfo. Recognize it
-    # before scanning embedded URLs so whitespace between command args still works.
-    standalone = _STANDALONE_USERINFO_URL.fullmatch(value)
-    if standalone is not None:
-        try:
-            parsed = urlsplit(value)
-        except ValueError:
-            # A malformed host need not prevent redacting the preceding userinfo.
-            scheme, destination = standalone.groups()
-            value = f"{scheme}***@{destination}"
-        else:
-            _, _, host = parsed.netloc.rpartition("@")
-            value = urlunsplit(
-                (
-                    parsed.scheme,
-                    f"***@{host}",
-                    parsed.path,
-                    parsed.query,
-                    parsed.fragment,
-                ),
-            )
-
-    return _HTTP_URL_PATTERN.sub(redact_url, value)
+    """Redact both standalone and embedded HTTP(S) URLs in one argv element."""
+    if prefix := _HTTP_URL_ARG_PREFIX.match(value):
+        # argv gives us the URL boundary even with unescaped spaces in the URL.
+        return prefix.group() + _redact_http_url(value[prefix.end() :])
+    return _redact_embedded_urls(value)
 
 
 def format_command_for_display(command: Sequence[str | Path]) -> str:
@@ -154,7 +155,7 @@ def format_command_for_display(command: Sequence[str | Path]) -> str:
 def redact_command_for_exception(command: object) -> object:
     """Redact URL credentials from a subprocess exception command."""
     if isinstance(command, str):
-        return _redact_url_credentials(command)
+        return _redact_embedded_urls(command)
     if isinstance(command, list):
         return [_redact_url_credentials(str(part)) for part in command]
     if isinstance(command, tuple):

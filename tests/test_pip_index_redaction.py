@@ -260,6 +260,41 @@ def test_embedded_url_credentials_are_redacted(argument: str, expected: str) -> 
     assert redact_command_for_exception(["install", argument]) == ["install", expected]
 
 
+@pytest.mark.parametrize(
+    ("argument", "expected"),
+    [
+        (
+            "https://user:synthetic pass@repo.example/simple/?comment=hello world",
+            "https://***@repo.example/simple/?comment=hello world",
+        ),
+        (
+            "https://repo.example/simple/?password=synthetic pass",
+            "https://repo.example/simple/?password=***",
+        ),
+        (
+            "--index-url=GIT+HTTPS://user:synthetic pass@repo.example/some path?token=a b",
+            "--index-url=git+https://***@repo.example/some path?token=***",
+        ),
+        (
+            "https://user:synthetic pass@[bad-host/?password=synthetic pass#keep",
+            "https://***@[bad-host/?password=***#keep",
+        ),
+    ],
+)
+def test_standalone_url_redacts_entire_argv_argument(
+    argument: str,
+    expected: str,
+) -> None:
+    assert format_command_for_display(["pip", "install", argument]) == (
+        f"pip install {expected}"
+    )
+    assert redact_command_for_exception(("pip", "install", argument)) == (
+        "pip",
+        "install",
+        expected,
+    )
+
+
 @pytest.mark.parametrize("scheme", ["https", "git+https"])
 @pytest.mark.parametrize("whitespace", [" ", "\t"])
 def test_standalone_url_masks_whitespace_in_password(
