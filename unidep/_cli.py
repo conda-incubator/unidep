@@ -40,8 +40,8 @@ from unidep._doctor import run_doctor_command
 from unidep._pip_indices import (
     MissingPipIndexEnvironmentVariablesError,
     _validate_pip_indices_env_vars,
-    build_pip_index_arguments,
     format_command_for_display,
+    prepare_pip_index_arguments,
     redact_command_for_exception,
 )
 from unidep._pixi import generate_pixi_toml
@@ -66,6 +66,7 @@ from unidep.utils import (
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from unidep._pip_indices import PipIndexArguments
     from unidep.utils import PathWithExtras
 
 try:  # pragma: no cover
@@ -905,7 +906,9 @@ def _maybe_exe(conda_executable: CondaExecutable) -> str:
         )
         return os.path.normpath(_find_windows_path(conda_executable))
     executable = _get_conda_executable(conda_executable)
-    assert executable is not None
+    if executable is None:
+        print(f"❌ Conda executable `{conda_executable}` not found.", file=sys.stderr)
+        sys.exit(1)
     return executable
 
 
@@ -1153,11 +1156,23 @@ def _use_uv(no_uv: bool) -> bool:  # noqa: FBT001
     return shutil.which("uv") is not None
 
 
-def _run_with_redacted_command(command: Sequence[str | Path]) -> None:
+def _run_pip_install(
+    installer: Sequence[str],
+    arguments: Sequence[str],
+    *,
+    index_args: PipIndexArguments,
+    label: str,
+    dry_run: bool,
+) -> None:
+    display_command = [*installer, *index_args.display, *arguments]
+    print_phase(label)
+    print_command(label, format_command_for_display(display_command))
+    if dry_run:
+        return
     try:
-        subprocess.run(command, check=True)
+        subprocess.run([*installer, *index_args.installer, *arguments], check=True)
     except subprocess.CalledProcessError as exc:
-        exc.cmd = redact_command_for_exception(exc.cmd)
+        exc.cmd = redact_command_for_exception(display_command)
         raise
 
 
@@ -1190,38 +1205,24 @@ def _pip_install_local(
     python_executable: str,
     conda_run: list[str],
     no_uv: bool,
-    index_args: Sequence[str] = (),
+    index_args: PipIndexArguments,
     flags: list[str] | None = None,
 ) -> None:
     if _use_uv(no_uv):
-        pip_command = [
-            *conda_run,
-            "uv",
-            "pip",
-            "install",
-            "--python",
-            python_executable,
-            *index_args,
-        ]
+        installer = [*conda_run, "uv", "pip", "install", "--python", python_executable]
     else:
-        pip_command = [
-            *conda_run,
-            python_executable,
-            "-m",
-            "pip",
-            "install",
-            *index_args,
-        ]
-
-    if flags:
-        pip_command.extend(flags)
-
-    pip_command.extend(_pip_install_local_arguments(folders, editable=editable))
-
-    print_phase("Installing project")
-    print_command("Installing project", format_command_for_display(pip_command))
-    if not dry_run:
-        _run_with_redacted_command(pip_command)
+        installer = [*conda_run, python_executable, "-m", "pip", "install"]
+    arguments = [
+        *(flags or []),
+        *_pip_install_local_arguments(folders, editable=editable),
+    ]
+    _run_pip_install(
+        installer,
+        arguments,
+        index_args=index_args,
+        label="Installing project",
+        dry_run=dry_run,
+    )
 
 
 def _collect_installable_local_paths(
@@ -1342,10 +1343,9 @@ def _install_command(  # noqa: PLR0912, PLR0915
         )
     install_pip_dependencies = bool(env_spec.pip) and not skip_pip
     needs_python = install_pip_dependencies or bool(local_paths.all_paths)
-    index_args = (
-        build_pip_index_arguments(env_spec.pip_indices, dry_run=dry_run)
-        if needs_python
-        else []
+    index_args = prepare_pip_index_arguments(
+        env_spec.pip_indices if needs_python else (),
+        dry_run=dry_run,
     )
     if conda_lock_file:
         if conda_executable is None:
@@ -1425,34 +1425,23 @@ def _install_command(  # noqa: PLR0912, PLR0915
             editable=True,
         )
         if use_uv:
-            pip_command = [
+            installer = [
                 *conda_run,
                 "uv",
                 "pip",
                 "install",
                 "--python",
                 python_executable,
-                *index_args,
-                *local_dependency_args,
-                *env_spec.pip,
             ]
         else:
-            pip_command = [
-                *conda_run,
-                python_executable,
-                "-m",
-                "pip",
-                "install",
-                *index_args,
-                *env_spec.pip,
-            ]
-        print_phase("Installing pip dependencies")
-        print_command(
-            "Installing pip dependencies",
-            format_command_for_display(pip_command),
+            installer = [*conda_run, python_executable, "-m", "pip", "install"]
+        _run_pip_install(
+            installer,
+            [*local_dependency_args, *env_spec.pip],
+            index_args=index_args,
+            label="Installing pip dependencies",
+            dry_run=dry_run,
         )
-        if not dry_run:  # pragma: no cover
-            _run_with_redacted_command(pip_command)
 
     if local_paths.all_paths:
         pip_flags = ["--no-deps"]  # we just ran pip/conda install, so skip

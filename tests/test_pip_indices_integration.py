@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 from contextlib import nullcontext
 from textwrap import dedent
@@ -17,6 +18,7 @@ from unidep._pip_indices import MissingPipIndexEnvironmentVariablesError
 
 if TYPE_CHECKING:
     from pathlib import Path
+    from typing import NoReturn
 
 PRIVATE_INDEX = "https://user:${UNIDEP_TEST_TOKEN}@private.example/simple/"
 PUBLIC_INDEX = "https://pypi.org/simple/"
@@ -217,3 +219,67 @@ def test_installer_gets_expanded_deduplicated_indices_without_logging_secrets(
     out = capsys.readouterr().out
     assert "example-secret" not in out
     assert "--index-url https://***@private.example/simple/" in out
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+@pytest.mark.parametrize("phase", ["dependencies", "local"])
+def test_installer_uses_index_template_in_logs_and_exceptions(
+    dry_run: bool,  # noqa: FBT001
+    phase: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    expanded_value = "synthetic-path-secret"
+    template = "https://dl.cloudsmith.io/${UNIDEP_TEST_TOKEN}/org/repo/python/simple/"
+    literal_url = (
+        "https://user:literal-pass@private.example/simple/?token=literal-token"
+    )
+    monkeypatch.setenv("UNIDEP_TEST_TOKEN", expanded_value)
+    monkeypatch.delenv("CONDA_PREFIX", raising=False)
+    monkeypatch.delenv("MAMBA_ROOT_PREFIX", raising=False)
+    req = tmp_path / "requirements.yaml"
+    req.write_text(
+        f"pip_indices:\n  - {template}\n  - {literal_url}\ndependencies:\n  - pip: example\n",
+    )
+    if phase == "local":
+        (tmp_path / "setup.py").write_text("from setuptools import setup\nsetup()\n")
+
+    def fail(command: list[str], *, check: bool) -> NoReturn:
+        assert check
+        raise subprocess.CalledProcessError(1, command)
+
+    expected = (
+        nullcontext() if dry_run else pytest.raises(subprocess.CalledProcessError)
+    )
+    with patch("subprocess.run", side_effect=fail) as run, expected as failure:
+        _install_command(
+            req,
+            conda_executable=None,
+            conda_env_name=None,
+            conda_env_prefix=None,
+            conda_lock_file=None,
+            dry_run=dry_run,
+            editable=False,
+            skip_conda=True,
+            skip_local=phase == "dependencies",
+            skip_pip=phase == "local",
+        )
+
+    captured = capsys.readouterr()
+    output = captured.out + captured.err
+    if dry_run:
+        run.assert_not_called()
+    else:
+        run.assert_called_once()
+        invoked = run.call_args.args[0]
+        assert template.replace("${UNIDEP_TEST_TOKEN}", expanded_value) in invoked
+        assert literal_url in invoked
+        assert failure is not None
+        assert template in failure.value.cmd
+        output += str(failure.value)
+    assert template in captured.out
+    assert "https://***@private.example/simple/?token=***" in captured.out
+    assert expanded_value not in output
+    assert "literal-pass" not in output
+    assert "literal-token" not in output

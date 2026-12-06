@@ -10,8 +10,8 @@ import pytest
 
 from unidep._cli import _install_command, _pip_install_local
 from unidep._pip_indices import (
-    build_pip_index_arguments,
     format_command_for_display,
+    prepare_pip_index_arguments,
     redact_command_for_exception,
 )
 
@@ -34,7 +34,7 @@ def test_pip_install_local_print_redacts_index_credentials(
             python_executable="/usr/bin/python",
             conda_run=[],
             no_uv=True,
-            index_args=build_pip_index_arguments(
+            index_args=prepare_pip_index_arguments(
                 [
                     "https://token:${PRIVATE_REPO_TOKEN}@private.example.com/simple/",
                 ],
@@ -113,7 +113,7 @@ def test_pip_install_local_error_redacts_index_credentials(
             python_executable="/usr/bin/python",
             conda_run=[],
             no_uv=True,
-            index_args=build_pip_index_arguments(
+            index_args=prepare_pip_index_arguments(
                 [
                     "https://token:${PRIVATE_REPO_TOKEN}@private.example.com/simple/",
                 ],
@@ -236,6 +236,20 @@ dependencies:
         (
             "pkg @ https://user:secret@example/pkg.whl?token=abc&download=1",
             "pkg @ https://***@example/pkg.whl?token=***&download=1",
+        ),
+        (
+            "example @ https://store.example/a.whl?sv=2025-01-05&sp=r&sig=fixture-signature",
+            "example @ https://store.example/a.whl?sv=2025-01-05&sp=r&sig=***",
+        ),
+        (
+            "example @ https://store.example/b.whl?X-Amz-Signature=fixture-signature"
+            "&X-Amz-Security-Token=fixture-token&X-Amz-Credential=fixture-auth",
+            "example @ https://store.example/b.whl?X-Amz-Signature=***"
+            "&X-Amz-Security-Token=***&X-Amz-Credential=***",
+        ),
+        (
+            "example @ https://store.example/c.whl?X-Goog-Signature=fixture-signature&signature=fixture-key",
+            "example @ https://store.example/c.whl?X-Goog-Signature=***&signature=***",
         ),
         (
             "--index-url=https://user:secret@example/simple/?Api%5FKey=abc#fragment",

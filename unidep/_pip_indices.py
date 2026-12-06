@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import re
 import sys
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
 if TYPE_CHECKING:
@@ -32,6 +32,12 @@ _SENSITIVE_QUERY_PARAMS = {
     "password",
     "passwd",
     "secret",
+    "sig",
+    "signature",
+    "x-amz-signature",
+    "x-amz-security-token",
+    "x-amz-credential",
+    "x-goog-signature",
 }
 
 
@@ -39,7 +45,18 @@ class MissingPipIndexEnvironmentVariablesError(ValueError):
     """Raised when pip index URL environment variable placeholders are unset."""
 
 
-def _validate_pip_indices_env_vars(pip_indices: Sequence[str]) -> None:
+class PipIndexArguments(NamedTuple):
+    """Installer arguments and their unexpanded display counterparts."""
+
+    installer: list[str]
+    display: list[str]
+
+
+def _validate_pip_indices_env_vars(
+    pip_indices: Sequence[str],
+    *,
+    dry_run: bool = False,
+) -> bool:
     """Validate that all env vars referenced by pip index URLs are set."""
     missing_names = sorted(
         {
@@ -49,13 +66,17 @@ def _validate_pip_indices_env_vars(pip_indices: Sequence[str]) -> None:
             if (match.group("braced") or match.group("plain")) not in os.environ
         },
     )
-    if missing_names:
-        names = ", ".join(missing_names)
-        msg = (
-            f"Unresolved environment variable(s) {names} in pip_indices."
-            " Set the variable(s) before installing or remove the placeholder(s)."
-        )
+    if not missing_names:
+        return True
+    names = ", ".join(missing_names)
+    msg = (
+        f"Unresolved environment variable(s) {names} in pip_indices."
+        " Set the variable(s) before installing or remove the placeholder(s)."
+    )
+    if not dry_run:
         raise MissingPipIndexEnvironmentVariablesError(msg)
+    print(f"Dry run: {msg}", file=sys.stderr)
+    return False
 
 
 def _expand_pip_indices_for_installer(
@@ -64,12 +85,7 @@ def _expand_pip_indices_for_installer(
     dry_run: bool,
 ) -> tuple[str, ...]:
     """Expand index env vars for installation, allowing placeholders in previews."""
-    try:
-        _validate_pip_indices_env_vars(pip_indices)
-    except MissingPipIndexEnvironmentVariablesError as error:
-        if not dry_run:
-            raise
-        print(f"Dry run: {error}", file=sys.stderr)
+    if not _validate_pip_indices_env_vars(pip_indices, dry_run=dry_run):
         return tuple(pip_indices)
     return tuple(os.path.expandvars(index) for index in pip_indices)
 
@@ -83,22 +99,35 @@ def normalize_pip_indices(pip_indices: Sequence[str] | None) -> tuple[str, ...]:
     return tuple(pip_indices)
 
 
+def _format_pip_index_arguments(pip_indices: Sequence[str]) -> list[str]:
+    args = []
+    for i, index in enumerate(pip_indices):
+        args.extend(["--extra-index-url" if i else "--index-url", index])
+    return args
+
+
 def build_pip_index_arguments(
     pip_indices: Sequence[str],
     *,
     dry_run: bool = False,
 ) -> list[str]:
-    """Build pip/uv index arguments from pip_indices list."""
-    args = []
-    if pip_indices:
-        expanded_indices = _expand_pip_indices_for_installer(
-            pip_indices,
-            dry_run=dry_run,
-        )
-        args.extend(["--index-url", expanded_indices[0]])
-        for index in expanded_indices[1:]:
-            args.extend(["--extra-index-url", index])
-    return args
+    """Build pip/uv index arguments from the configured URLs."""
+    return _format_pip_index_arguments(
+        _expand_pip_indices_for_installer(pip_indices, dry_run=dry_run),
+    )
+
+
+def prepare_pip_index_arguments(
+    pip_indices: Sequence[str],
+    *,
+    dry_run: bool = False,
+) -> PipIndexArguments:
+    """Keep expanded credentials out of the display argv, even in URL paths."""
+    display_args = _format_pip_index_arguments(pip_indices)
+    if dry_run:
+        _validate_pip_indices_env_vars(pip_indices, dry_run=True)
+        return PipIndexArguments([], display_args)
+    return PipIndexArguments(build_pip_index_arguments(pip_indices), display_args)
 
 
 def _redact_userinfo(authority: str) -> str:

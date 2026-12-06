@@ -2208,7 +2208,18 @@ def test_install_without_pip_work_does_not_resolve_python(tmp_path: Path) -> Non
     run.assert_not_called()
 
 
-@pytest.mark.parametrize("operation", ["dependencies", "lock", "named-pip"])
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "dependencies",
+        "lock",
+        "named-pip",
+        pytest.param(
+            "explicit",
+            marks=pytest.mark.skipif(os.name == "nt", reason="Unix executable lookup"),
+        ),
+    ],
+)
 def test_install_reports_required_conda_executable(
     operation: str,
     tmp_path: Path,
@@ -2225,6 +2236,8 @@ def test_install_reports_required_conda_executable(
         args += ["--conda-lock-file", str(tmp_path / "conda-lock.yml")]
     elif operation == "named-pip":
         args += ["--skip-conda"]
+    elif operation == "explicit":
+        args += ["--conda-executable", "conda"]
     monkeypatch.setattr(sys, "argv", args)
 
     with pytest.raises(SystemExit) as exc:

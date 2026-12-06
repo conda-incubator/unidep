@@ -13,7 +13,7 @@ import yaml
 
 from unidep._cli import main
 from unidep._conda_env import create_conda_env_specification
-from unidep._pip_indices import build_pip_index_arguments
+from unidep._pip_indices import build_pip_index_arguments, prepare_pip_index_arguments
 
 
 class TestBuildPipIndexArguments:
@@ -86,6 +86,11 @@ class TestBuildPipIndexArguments:
         ):
             build_pip_index_arguments(indices)
 
+        assert build_pip_index_arguments(indices, dry_run=True) == [
+            "--index-url",
+            *indices,
+        ]
+
     def test_complex_environment_variables(self) -> None:
         """Test complex environment variable patterns."""
         os.environ["DOMAIN"] = "example.com"
@@ -133,7 +138,7 @@ class TestPipInstallLocalWithIndices:
             python_executable="/usr/bin/python",
             conda_run=[],
             no_uv=True,
-            index_args=build_pip_index_arguments(
+            index_args=prepare_pip_index_arguments(
                 ["https://pypi.org/simple/", "https://test.pypi.org/simple/"],
             ),
             flags=["--no-deps"],
@@ -173,7 +178,7 @@ class TestPipInstallLocalWithIndices:
             python_executable="/usr/bin/python",
             conda_run=[],
             no_uv=False,  # Enable uv
-            index_args=build_pip_index_arguments(["https://private.com/simple/"]),
+            index_args=prepare_pip_index_arguments(["https://private.com/simple/"]),
             flags=["--no-deps"],
         )
 

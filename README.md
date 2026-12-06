@@ -401,7 +401,7 @@ The `pip_indices` field allows you to specify pip index URLs for installing pack
 
 #### How It Works
 
-When `pip_indices` is specified:
+When `pip_indices` is specified for `unidep install` (using pip or uv):
 
 1. **First index replaces the default**: UniDep passes the first URL as `--index-url`. List `https://pypi.org/simple/` explicitly if you still want PyPI available.
 2. **Subsequent indices are extra**: UniDep passes each remaining URL as `--extra-index-url`.
@@ -433,7 +433,7 @@ pip_indices = [
 
 #### Generated Output
 
-When generating `environment.yaml` files, `pip_indices` are included as `pip-repositories`:
+`unidep merge` and `unidep conda-lock` instead write `pip_indices` as `pip-repositories` in their environment YAML. This does not disable PyPI for `conda-lock`: it defaults to `allow-pypi-requests: true`, so PyPI stays enabled unless you configure `conda-lock` otherwise.
 
 ```yaml
 # Generated environment.yaml
