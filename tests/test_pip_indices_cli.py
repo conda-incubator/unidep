@@ -9,6 +9,7 @@ from pathlib import Path  # noqa: TC003
 from unittest.mock import MagicMock, patch
 
 import pytest
+import yaml
 
 from unidep._cli import main
 from unidep._conda_env import create_conda_env_specification
@@ -124,7 +125,7 @@ class TestPipInstallLocalWithIndices:
         mock_which.return_value = "/usr/bin/pip"
         mock_run.return_value = MagicMock(returncode=0)
 
-        # Call with pip_indices
+        # Call with explicit index arguments
         _pip_install_local(
             "test_package",
             editable=False,
@@ -132,7 +133,9 @@ class TestPipInstallLocalWithIndices:
             python_executable="/usr/bin/python",
             conda_run=[],
             no_uv=True,
-            pip_indices=["https://pypi.org/simple/", "https://test.pypi.org/simple/"],
+            index_args=build_pip_index_arguments(
+                ["https://pypi.org/simple/", "https://test.pypi.org/simple/"],
+            ),
             flags=["--no-deps"],
         )
 
@@ -162,7 +165,7 @@ class TestPipInstallLocalWithIndices:
         mock_which.side_effect = which_side_effect
         mock_run.return_value = MagicMock(returncode=0)
 
-        # Call with pip_indices
+        # Call with explicit index arguments
         _pip_install_local(
             "test_package",
             editable=False,
@@ -170,7 +173,7 @@ class TestPipInstallLocalWithIndices:
             python_executable="/usr/bin/python",
             conda_run=[],
             no_uv=False,  # Enable uv
-            pip_indices=["https://private.com/simple/"],
+            index_args=build_pip_index_arguments(["https://private.com/simple/"]),
             flags=["--no-deps"],
         )
 
@@ -506,11 +509,8 @@ class TestPipIndicesIntegration:
                 str(tmp_path),
                 "--depth",
                 "1",
-                "--dry-run",
-                "--editable",
                 "--skip-conda",
-                "--conda-env-name",
-                "test-env",
+                "--skip-local",
             ],
         )
 
@@ -577,47 +577,46 @@ platforms:
         assert "- https://pypi.org/simple/" in content
         assert "- https://test.pypi.org/simple/" in content
 
-    @patch("unidep._conda_lock.conda_lock_command")
+    @patch("unidep._conda_lock._run_conda_lock")
     def test_conda_lock_with_pip_indices(
         self,
-        mock_conda_lock: MagicMock,
+        mock_run_lock: MagicMock,
         tmp_path: Path,
     ) -> None:
-        """Test that conda-lock properly includes pip_indices."""
-        from unidep._conda_lock import conda_lock_command
+        """Check the actual environment spec passed to the lock runner."""
+        from unidep._conda_lock import _conda_lock_global
 
-        # Create requirements file with pip_indices
         req_file = tmp_path / "requirements.yaml"
-        req_file.write_text("""
-name: test
+        req_file.write_text("""\
 channels:
   - conda-forge
 pip_indices:
   - https://pypi.org/simple/
   - https://private.com/simple/
 dependencies:
-  - numpy
   - pip: requests
 """)
 
-        # Run conda-lock command (mocked)
-        conda_lock_command(
+        _conda_lock_global(
             depth=1,
             directory=tmp_path,
-            files=None,
+            files=[req_file],
             platforms=["linux-64"],
             verbose=False,
-            only_global=False,
             ignore_pins=[],
             skip_dependencies=[],
             overwrite_pins=[],
             check_input_hash=False,
             extra_flags=[],
-            lockfile=str(tmp_path / "conda-lock.yml"),
+            lockfile="conda-lock.yml",
         )
 
-        # Verify that the mock was called and pip_indices were passed through
-        assert mock_conda_lock.called
+        mock_run_lock.assert_called_once()
+        env_file = mock_run_lock.call_args.args[0]
+        assert yaml.safe_load(env_file.read_text())["pip-repositories"] == [
+            "https://pypi.org/simple/",
+            "https://private.com/simple/",
+        ]
 
     def test_merge_command_with_indices(self, tmp_path: Path) -> None:
         """Test unidep merge command with pip_indices."""

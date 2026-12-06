@@ -9,7 +9,11 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from unidep._cli import _install_command, _pip_install_local
-from unidep._pip_indices import format_command_for_display, redact_command_for_exception
+from unidep._pip_indices import (
+    build_pip_index_arguments,
+    format_command_for_display,
+    redact_command_for_exception,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -30,9 +34,11 @@ def test_pip_install_local_print_redacts_index_credentials(
             python_executable="/usr/bin/python",
             conda_run=[],
             no_uv=True,
-            pip_indices=[
-                "https://token:${PRIVATE_REPO_TOKEN}@private.example.com/simple/",
-            ],
+            index_args=build_pip_index_arguments(
+                [
+                    "https://token:${PRIVATE_REPO_TOKEN}@private.example.com/simple/",
+                ],
+            ),
             flags=None,
         )
 
@@ -107,9 +113,11 @@ def test_pip_install_local_error_redacts_index_credentials(
             python_executable="/usr/bin/python",
             conda_run=[],
             no_uv=True,
-            pip_indices=[
-                "https://token:${PRIVATE_REPO_TOKEN}@private.example.com/simple/",
-            ],
+            index_args=build_pip_index_arguments(
+                [
+                    "https://token:${PRIVATE_REPO_TOKEN}@private.example.com/simple/",
+                ],
+            ),
             flags=None,
         )
 
@@ -212,3 +220,41 @@ dependencies:
 
     assert "synthetic-token" not in str(exc_info.value)
     assert "https://***@private.example.com/simple/" in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("argument", "expected"),
+    [
+        (
+            "git+https://user:secret@example/repo.git",
+            "git+https://***@example/repo.git",
+        ),
+        (
+            "https://user:secret@[bad-host/?token=abc",
+            "https://***@[bad-host/?token=***",
+        ),
+        (
+            "pkg @ https://user:secret@example/pkg.whl?token=abc&download=1",
+            "pkg @ https://***@example/pkg.whl?token=***&download=1",
+        ),
+        (
+            "--index-url=https://user:secret@example/simple/?Api%5FKey=abc#fragment",
+            "--index-url=https://***@example/simple/?Api%5FKey=***#fragment",
+        ),
+        (
+            "https://example/download?x=a%20b&access_token=abc&auth=a'b&password=x=y",
+            "https://example/download?x=a%20b&access_token=***&auth=***&password=***",
+        ),
+        (
+            "https://example/@public?key=x&apikey=y&passwd=z&secret=123",
+            "https://example/@public?key=***&apikey=***&passwd=***&secret=***",
+        ),
+        (
+            "https://example/abc?download=true#token=not-a-query",
+            "https://example/abc?download=true#token=not-a-query",
+        ),
+    ],
+)
+def test_embedded_url_credentials_are_redacted(argument: str, expected: str) -> None:
+    assert format_command_for_display(["install", argument]) == f"install {expected}"
+    assert redact_command_for_exception(["install", argument]) == ["install", expected]

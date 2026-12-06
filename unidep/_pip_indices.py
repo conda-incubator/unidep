@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import os
 import re
+import sys
 from typing import TYPE_CHECKING
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import unquote_plus
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -16,12 +17,28 @@ _ENV_VAR_PATTERN = re.compile(
     r"\$(?:\{(?P<braced>[A-Za-z_][A-Za-z0-9_]*)\}|(?P<plain>[A-Za-z_][A-Za-z0-9_]*))",
 )
 
+_HTTP_URL_PATTERN = re.compile(
+    r"((?:git\+)?https?://)([^/?#\s]+)([^#\s]*)",
+    re.IGNORECASE,
+)
+_SENSITIVE_QUERY_PARAMS = {
+    "token",
+    "access_token",
+    "auth",
+    "key",
+    "api_key",
+    "apikey",
+    "password",
+    "passwd",
+    "secret",
+}
+
 
 class MissingPipIndexEnvironmentVariablesError(ValueError):
     """Raised when pip index URL environment variable placeholders are unset."""
 
 
-def _validate_pip_indices_env_vars(pip_indices: Sequence[str]) -> tuple[str, ...]:
+def _validate_pip_indices_env_vars(pip_indices: Sequence[str]) -> None:
     """Validate that all env vars referenced by pip index URLs are set."""
     missing_names = sorted(
         {
@@ -35,15 +52,24 @@ def _validate_pip_indices_env_vars(pip_indices: Sequence[str]) -> tuple[str, ...
         names = ", ".join(missing_names)
         msg = (
             f"Unresolved environment variable(s) {names} in pip_indices."
-            " Set the variable(s) before running UniDep or remove the placeholder(s)."
+            " Set the variable(s) before installing or remove the placeholder(s)."
         )
         raise MissingPipIndexEnvironmentVariablesError(msg)
-    return tuple(pip_indices)
 
 
-def _expand_pip_indices_for_installer(pip_indices: Sequence[str]) -> tuple[str, ...]:
-    """Expand pip index env vars for installer command arguments."""
-    _validate_pip_indices_env_vars(pip_indices)
+def _expand_pip_indices_for_installer(
+    pip_indices: Sequence[str],
+    *,
+    dry_run: bool,
+) -> tuple[str, ...]:
+    """Expand index env vars for installation, allowing placeholders in previews."""
+    try:
+        _validate_pip_indices_env_vars(pip_indices)
+    except MissingPipIndexEnvironmentVariablesError as error:
+        if not dry_run:
+            raise
+        print(f"Dry run: {error}", file=sys.stderr)
+        return tuple(pip_indices)
     return tuple(os.path.expandvars(index) for index in pip_indices)
 
 
@@ -52,15 +78,22 @@ def normalize_pip_indices(pip_indices: Sequence[str] | None) -> tuple[str, ...]:
     if pip_indices is None:
         return ()
     if isinstance(pip_indices, str):
-        return _validate_pip_indices_env_vars((pip_indices,))
-    return _validate_pip_indices_env_vars(pip_indices)
+        return (pip_indices,)
+    return tuple(pip_indices)
 
 
-def build_pip_index_arguments(pip_indices: Sequence[str]) -> list[str]:
+def build_pip_index_arguments(
+    pip_indices: Sequence[str],
+    *,
+    dry_run: bool = False,
+) -> list[str]:
     """Build pip/uv index arguments from pip_indices list."""
     args = []
     if pip_indices:
-        expanded_indices = _expand_pip_indices_for_installer(pip_indices)
+        expanded_indices = _expand_pip_indices_for_installer(
+            pip_indices,
+            dry_run=dry_run,
+        )
         args.extend(["--index-url", expanded_indices[0]])
         for index in expanded_indices[1:]:
             args.extend(["--extra-index-url", index])
@@ -68,19 +101,23 @@ def build_pip_index_arguments(pip_indices: Sequence[str]) -> list[str]:
 
 
 def _redact_url_credentials(value: str) -> str:
-    """Redact userinfo credentials from HTTP(S) URLs."""
-    try:
-        parsed = urlsplit(value)
-    except ValueError:
-        return value
-    if parsed.scheme not in {"http", "https"} or "@" not in parsed.netloc:
-        return value
-    _userinfo, host = parsed.netloc.rsplit("@", 1)
-    if not host:
-        return value
-    return urlunsplit(
-        (parsed.scheme, f"***@{host}", parsed.path, parsed.query, parsed.fragment),
-    )
+    """Redact userinfo and sensitive query values in embedded HTTP(S) URLs."""
+
+    def redact_url(match: re.Match[str]) -> str:
+        scheme, authority, suffix = match.groups()
+        _, at, host = authority.rpartition("@")
+        if at and host:
+            authority = f"***@{host}"
+
+        path, question, query = suffix.partition("?")
+        query_parts = query.split("&")
+        for i, part in enumerate(query_parts):
+            key, equals, _value = part.partition("=")
+            if equals and unquote_plus(key).lower() in _SENSITIVE_QUERY_PARAMS:
+                query_parts[i] = f"{key}=***"
+        return f"{scheme}{authority}{path}{question}{'&'.join(query_parts)}"
+
+    return _HTTP_URL_PATTERN.sub(redact_url, value)
 
 
 def format_command_for_display(command: Sequence[str | Path]) -> str:
