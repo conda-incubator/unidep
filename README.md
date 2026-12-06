@@ -459,7 +459,7 @@ refresh = "always"
 
 The default `refresh: missing` uses an existing environment variable, even if it is empty. `refresh: always` runs the command even when the variable is set. UniDep runs at most one command per referenced variable per install, without a shell, in the caller's working directory (not the requirements file's directory). The command must emit one non-empty line of UTF-8 to stdout within 60 seconds. If multiple files define the same variable, their command and refresh policy must agree.
 
-Resolved values are used only for pip index arguments; they are not exported to the environment or written to generated files. Commands do not run for `--dry-run` or for non-install commands such as `merge`, `conda-lock`, `pixi`, `pip`, `conda`, and `pip-compile`.
+Resolved values are used only for pip index arguments; they are not exported to the environment or written to generated files. UniDep redacts its own displayed commands and installer exception arguments. It does not filter pip/uv subprocess stdout or stderr, including when pip/uv runs through `conda run`. Credential commands do not run for `--dry-run` or for non-install commands such as `merge`, `conda-lock`, `pixi`, `pip`, `conda`, and `pip-compile`.
 
 > [!WARNING]
 > Installing can execute commands from any selected requirements file, including discovered or transitive files, with your user permissions. Review those files before installing, or pass `--no-env-commands` to `install` or `install-all` to use only existing environment variables for these placeholders. This flag does not disable package build scripts.

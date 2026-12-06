@@ -211,6 +211,37 @@ def test_install_refreshes_only_for_active_indices(
     assert bool(err) == ("--dry-run" in flags)
 
 
+@pytest.mark.parametrize("preflight", ["missing-lock-target", "missing-python"])
+def test_invalid_install_does_not_run_credential_commands(
+    preflight: str,
+    index_command_projects: list[Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    project = index_command_projects[0]
+    (project.parent / "setup.py").write_text("from setuptools import setup\nsetup()\n")
+    args = ["unidep", "install", str(project), "--skip-conda"]
+    if preflight == "missing-lock-target":
+        lock = project.parent / "conda-lock.yml"
+        lock.touch()
+        args += ["--conda-executable", "micromamba", "--conda-lock-file", str(lock)]
+        message = "Please provide either `--conda-env-name` or `--conda-env-prefix`"
+    else:
+        args += ["--conda-env-prefix", str(project.parent / "missing-python")]
+        message = "Python executable not found"
+    monkeypatch.setattr(sys, "argv", args)
+    result = subprocess.CompletedProcess(("refresh-index",), 0, b"synthetic\n")
+    with (
+        patch("subprocess.run", return_value=result) as run,
+        pytest.raises(SystemExit) as error,
+    ):
+        main()
+    assert error.value.code == 1
+    out, err = capsys.readouterr()
+    assert message in out + err
+    run.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "mode",
     ["skip-pip", "dry-run", "install", "dry-run-local", "install-local"],

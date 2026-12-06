@@ -242,7 +242,7 @@ def test_yaml_top_level_dash_keys_preserve_selectors_and_nested_keys(
 
     assert parsed.platforms == ["win-arm64"]
     assert parsed.pip_indices == ("https://example.org/simple/",)
-    assert parsed.env_vars["_Repo_TOKEN"].command == ("get-token",)
+    assert len(parsed) == 7  # Public positional unpacking must remain supported.
     assert set(parsed.requirements) == {"base-pkg", "local-pkg"}
     assert {spec.selector for spec in parsed.requirements["base-pkg"]} == {"linux64"}
     assert set(parsed.optional_dependencies) == {"dev-tools"}
@@ -421,6 +421,21 @@ def test_doctor_reports_invalid_optional_dependencies_mapping(tmp_path: Path) ->
     assert finding.details is not None
     assert "`optional_dependencies`" in finding.details
     assert str(path) in finding.details
+
+
+def test_yaml_conversion_and_doctor_validate_env_vars(tmp_path: Path) -> None:
+    path = tmp_path / "requirements.yaml"
+    path.write_text("env_vars: {TOKEN: {command: not-an-argv-list}}\n")
+    with pytest.raises(
+        ValueError,
+        match=r"env_vars\.TOKEN\.command.*requirements\.yaml",
+    ):
+        yaml_to_toml(path)
+
+    (finding,) = _check_project_local_dependencies(tmp_path)
+    assert finding.code == "project-local-dependency-scan-failed"
+    assert finding.details is not None
+    assert "env_vars.TOKEN.command" in finding.details
 
 
 def test_doctor_reports_unsatisfied_requires_unidep(tmp_path: Path) -> None:

@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import pytest
 
-from unidep._dependencies_parsing import parse_requirements
+from unidep._dependencies_parsing import _parse_requirements_with_env_vars
 from unidep._env_vars import (
     EnvVarCommand,
     EnvVarCommandError,
@@ -70,12 +70,11 @@ def test_env_var_specs_merge_across_files(tmp_path: Path, key: str | None) -> No
         "env_vars: {TOKEN: {command: [root-sentinel], refresh: missing}}\n",
     )
     with warning:
-        assert parse_requirements(*paths).env_vars == {
-            "TOKEN": EnvVarCommand(("root-sentinel",)),
-        }
+        _, specs = _parse_requirements_with_env_vars(*paths)
+        assert specs == {"TOKEN": EnvVarCommand(("root-sentinel",))}
         child.write_text("env_vars: {TOKEN: {command: [child-sentinel]}}\n")
         with pytest.raises(ValueError, match="TOKEN") as error:
-            parse_requirements(*paths)
+            _parse_requirements_with_env_vars(*paths)
     assert all(str(path) in str(error.value) for path in (root, child))
     assert "sentinel" not in str(error.value)
 

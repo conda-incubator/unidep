@@ -109,13 +109,16 @@ def build_pip_index_arguments(
     env: Mapping[str, str] | None = None,
 ) -> list[str]:
     """Build pip/uv index arguments from the configured URLs."""
-    index_env = os.environ if env is None else env
-    if not _validate_pip_indices_env_vars(pip_indices, dry_run=dry_run, env=index_env):
+    if not _validate_pip_indices_env_vars(pip_indices, dry_run=dry_run, env=env):
         return _format_pip_index_arguments(pip_indices)
+    if env is None:
+        return _format_pip_index_arguments(
+            [os.path.expandvars(url) for url in pip_indices],
+        )
     return _format_pip_index_arguments(
         [
             _ENV_VAR_PATTERN.sub(
-                lambda match: index_env[match["braced"] or match["plain"]],
+                lambda match: env[match["braced"] or match["plain"]],
                 index,
             )
             for index in pip_indices
@@ -191,12 +194,6 @@ def format_command_for_display(command: Sequence[str | Path]) -> str:
     return " ".join(_redact_url_credentials(str(part)) for part in command)
 
 
-def redact_command_for_exception(command: object) -> object:
-    """Redact URL credentials from a subprocess exception command."""
-    if isinstance(command, str):
-        return _redact_embedded_urls(command)
-    if isinstance(command, list):
-        return [_redact_url_credentials(str(part)) for part in command]
-    if isinstance(command, tuple):
-        return tuple(_redact_url_credentials(str(part)) for part in command)
-    return command
+def redact_command_for_exception(command: Sequence[str]) -> list[str]:
+    """Redact URL credentials from subprocess argv for an exception."""
+    return [_redact_url_credentials(part) for part in command]

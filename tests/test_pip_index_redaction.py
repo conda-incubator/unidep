@@ -67,29 +67,6 @@ def test_format_command_for_display_keeps_unparseable_urls(
     )
 
 
-def test_redact_command_for_exception_handles_non_list_commands() -> None:
-    tuple_command = (
-        "pip",
-        "install",
-        "https://token:synthetic-token@private.example.com/simple/",
-    )
-
-    assert (
-        redact_command_for_exception(
-            "https://token:synthetic-token@private.example.com/simple/",
-        )
-        == "https://***@private.example.com/simple/"
-    )
-    assert redact_command_for_exception(tuple_command) == (
-        "pip",
-        "install",
-        "https://***@private.example.com/simple/",
-    )
-
-    sentinel = object()
-    assert redact_command_for_exception(sentinel) is sentinel
-
-
 def test_pip_install_local_error_redacts_index_credentials(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -129,6 +106,8 @@ def test_pip_install_local_error_redacts_index_credentials(
             repr(exc_info.value.args),
         )
     )
+    assert exc_info.value.__context__ is None
+    assert exc_info.value.__cause__ is None
     assert "https://***@private.example.com/simple/" in str(exc_info.value)
 
 
@@ -309,11 +288,11 @@ def test_standalone_url_redacts_entire_argv_argument(
     assert format_command_for_display(["pip", "install", argument]) == (
         f"pip install {expected}"
     )
-    assert redact_command_for_exception(("pip", "install", argument)) == (
+    assert redact_command_for_exception(["pip", "install", argument]) == [
         "pip",
         "install",
         expected,
-    )
+    ]
 
 
 @pytest.mark.parametrize("scheme", ["https", "git+https"])
@@ -329,12 +308,12 @@ def test_standalone_url_masks_whitespace_in_password(
     assert redact_command_for_exception(command) == [*command[:-1], expected]
 
 
-def test_redact_command_for_exception_scans_urls_in_command_string() -> None:
-    command = (
+def test_redact_command_for_exception_scans_multiple_urls_in_one_argument() -> None:
+    argument = (
         "https://user:first@repo.example/simple/?download=yes\t"
         "git+https://user:second@repo.example/repo.git?token=abc"
     )
-    assert redact_command_for_exception(command) == (
-        "https://***@repo.example/simple/?download=yes\t"
-        "git+https://***@repo.example/repo.git?token=***"
-    )
+    assert redact_command_for_exception([f"references: {argument}"]) == [
+        "references: https://***@repo.example/simple/?download=yes\t"
+        "git+https://***@repo.example/repo.git?token=***",
+    ]

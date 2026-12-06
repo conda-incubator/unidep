@@ -14,7 +14,6 @@ from collections.abc import Mapping
 from difflib import get_close_matches
 from itertools import count
 from pathlib import Path
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 from packaging.requirements import Requirement
@@ -24,7 +23,7 @@ from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
 
 from unidep._conflicts import extract_version_operator
-from unidep._env_vars import EnvVarCommand, parse_env_vars
+from unidep._env_vars import parse_env_vars
 from unidep._version import __version__
 from unidep.platform_definitions import Platform, Spec, platforms_from_selector
 from unidep.utils import (
@@ -45,6 +44,8 @@ from unidep.utils import (
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
     from typing import Literal
+
+    from unidep._env_vars import EnvVarCommand
 
 
 if sys.version_info >= (3, 11):
@@ -176,7 +177,6 @@ class ParsedRequirements(NamedTuple):
     dependency_entries: list[DependencyEntry]
     optional_dependency_entries: dict[str, list[DependencyEntry]]
     pip_indices: tuple[str, ...] = ()
-    env_vars: Mapping[str, EnvVarCommand] = MappingProxyType({})
 
 
 class Requirements(NamedTuple):
@@ -326,6 +326,7 @@ def _normalize_config(data: object, path: Path) -> dict[str, Any]:
             f"Valid keys: {', '.join(documented_keys)}."
         )
         raise ValueError(msg)
+    parse_env_vars(normalized.get("env_vars", {}), source=path)
     return normalized
 
 
@@ -750,7 +751,7 @@ def parse_requirements(
         traversed.
 
     """
-    return _parse_requirements_internal(
+    parsed, _ = _parse_requirements_with_env_vars(
         *paths,
         ignore_pins=ignore_pins,
         overwrite_pins=overwrite_pins,
@@ -759,9 +760,10 @@ def parse_requirements(
         extras=extras,
         include_local_dependencies=include_local_dependencies,
     )
+    return parsed
 
 
-def _parse_requirements_internal(
+def _parse_requirements_with_env_vars(
     *paths: Path,
     ignore_pins: list[str] | None = None,
     overwrite_pins: list[str] | None = None,
@@ -772,7 +774,8 @@ def _parse_requirements_internal(
     root_local_dependencies: dict[str | None, list[LocalDependency]] | None = None,
     overrides: dict[Path, LocalDependency] | None = None,
     identifiers: Iterator[int] | None = None,
-) -> ParsedRequirements:
+) -> tuple[ParsedRequirements, dict[str, EnvVarCommand]]:
+    """Parse the requirements and collect credential commands from the same files."""
     paths_with_extras = _to_path_with_extras(paths, extras)
     ignore_pins = ignore_pins or []
     skip_dependencies = skip_dependencies or []
@@ -849,7 +852,7 @@ def _parse_requirements_internal(
                 local_dependency_chain=loaded.local_dependency_chain,
             )
 
-    return ParsedRequirements(
+    parsed = ParsedRequirements(
         sorted(channels),
         sorted(platforms),
         dict(requirements),
@@ -857,8 +860,8 @@ def _parse_requirements_internal(
         dependency_entries,
         defaultdict_to_dict(optional_dependency_entries),
         tuple(pip_indices),
-        {name: spec for name, (spec, _) in env_var_specs.items()},
     )
+    return parsed, {name: spec for name, (spec, _) in env_var_specs.items()}
 
 
 def _requirement_sequences(

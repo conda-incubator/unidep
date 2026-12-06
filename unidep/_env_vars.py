@@ -107,9 +107,9 @@ def resolve_env_vars(
     *,
     env: Mapping[str, str],
 ) -> dict[str, str]:
-    """Resolve only requested names, without modifying the process environment."""
+    """Resolve requested names once in input order without modifying the environment."""
     resolved: dict[str, str] = {}
-    for name in sorted(set(names)):
+    for name in dict.fromkeys(names):
         spec = specs.get(name)
         if spec is not None and (spec.refresh == "always" or name not in env):
             resolved[name] = _run_env_var_command(name, spec)

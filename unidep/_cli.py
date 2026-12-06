@@ -32,6 +32,7 @@ from unidep._conda_lock import conda_lock_command
 from unidep._dependencies_parsing import (
     DependencyEntry,
     _load,
+    _parse_requirements_with_env_vars,
     find_requirements_files,
     parse_local_dependencies,
     parse_requirements,
@@ -66,7 +67,7 @@ from unidep.utils import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
 
     from unidep._pip_indices import PipIndexArguments
     from unidep.utils import PathWithExtras
@@ -1182,8 +1183,14 @@ def _run_pip_install(
     try:
         subprocess.run([*installer, *index_args.installer, *arguments], check=True)
     except subprocess.CalledProcessError as exc:
-        display_cmd = cast("list[str]", redact_command_for_exception(display_command))
-        raise subprocess.CalledProcessError(exc.returncode, display_cmd) from None
+        returncode = exc.returncode
+    else:
+        return
+    # Leave the handler before raising so the original argv is not in __context__.
+    raise subprocess.CalledProcessError(
+        returncode,
+        redact_command_for_exception(display_command),
+    )
 
 
 def _pip_install_local_arguments(
@@ -1320,7 +1327,7 @@ def _install_command(  # noqa: PLR0912, PLR0915
     """Install the dependencies of a single `requirements.yaml` or `pyproject.toml` file."""  # noqa: E501
     start_time = time.time()
     paths_with_extras = [parse_folder_or_filename(f) for f in files]
-    requirements = parse_requirements(
+    requirements, env_vars = _parse_requirements_with_env_vars(
         *[f.path for f in paths_with_extras],
         ignore_pins=ignore_pins,
         overwrite_pins=overwrite_pins,
@@ -1355,17 +1362,16 @@ def _install_command(  # noqa: PLR0912, PLR0915
     install_pip_dependencies = bool(env_spec.pip) and not skip_pip
     needs_python = install_pip_dependencies or bool(local_paths.all_paths)
     active_indices = env_spec.pip_indices if needs_python else ()
-    index_env: Mapping[str, str] = os.environ
-    if not dry_run and not no_env_commands and active_indices and requirements.env_vars:
-        index_env = resolve_env_vars(
-            pip_index_env_var_names(active_indices),
-            requirements.env_vars,
-            env=os.environ,
-        )
-    index_args = prepare_pip_index_arguments(
-        active_indices,
-        dry_run=dry_run,
-        env=index_env,
+    index_names = (
+        pip_index_env_var_names(active_indices)
+        if env_vars and not dry_run and not no_env_commands
+        else ()
+    )
+    # Validate ambient inputs early, but defer commands until the pip target is ready.
+    index_args = (
+        prepare_pip_index_arguments(active_indices, dry_run=dry_run)
+        if env_vars.keys().isdisjoint(index_names)
+        else None
     )
     if conda_lock_file:
         if conda_executable is None:
@@ -1434,6 +1440,12 @@ def _install_command(  # noqa: PLR0912, PLR0915
             dry_run=dry_run,
         )
         conda_run = _maybe_conda_run(conda_executable, conda_env_name, conda_env_prefix)
+
+    if index_args is None:
+        index_args = prepare_pip_index_arguments(
+            active_indices,
+            env=resolve_env_vars(index_names, env_vars, env=os.environ),
+        )
 
     if install_pip_dependencies:
         use_uv = _use_uv(no_uv)

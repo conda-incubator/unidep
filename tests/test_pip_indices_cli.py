@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ntpath
 import os
 import sys
 import textwrap
@@ -37,6 +38,17 @@ def test_explicit_index_env_is_literal_and_does_not_fall_back(
         "--index-url",
         f"https://{value}@example.test/{value}/%OTHER%",
     ]
+    assert args.display == ["--index-url", template]
+
+
+def test_ambient_index_env_uses_platform_expansion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    template = "https://example.test/%UNIDEP_TEST_TOKEN%/simple/"
+    monkeypatch.setenv("UNIDEP_TEST_TOKEN", "ambient")
+    monkeypatch.setattr(os.path, "expandvars", ntpath.expandvars)
+    args = prepare_pip_index_arguments([template])
+    assert args.installer == ["--index-url", "https://example.test/ambient/simple/"]
     assert args.display == ["--index-url", template]
 
 
