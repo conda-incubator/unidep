@@ -3782,3 +3782,27 @@ def test_pixi_unmanaged_transitive_local_dependencies_stay_in_their_scope(
         dev_packages = base_packages | set(data["feature"]["dev"]["pypi-dependencies"])
     assert base_packages == {"base_pkg"}
     assert dev_packages == {"base_pkg", "dev_pkg"}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_pixi_base_override_applies_to_other_roots_regardless_of_order(
+    tmp_path: Path,
+    *,
+    reverse: bool,
+) -> None:
+    app, other = _setup_app_lib_other(tmp_path, "- pytest\n")
+    app.write_text(app.read_text() + "local_dependencies: [../lib]\n")
+    child = tmp_path / "lib" / "requirements.yaml"
+    child.write_text(child.read_text() + "local_dependencies: [../vendor]\n")
+    (tmp_path / "vendor").mkdir()
+    _write_file(
+        tmp_path / "vendor" / "requirements.yaml",
+        "dependencies: [vendor-runtime]\n",
+    )
+    other.write_text(
+        other.read_text() + "local_dependencies: [{local: ../vendor, use: skip}]\n",
+    )
+    roots = (other, app) if reverse else (app, other)
+
+    data = _generate_and_load(tmp_path / "pixi.toml", *roots)
+    assert set(data["environments"]["default"]) == {"app", "lib", "other"}

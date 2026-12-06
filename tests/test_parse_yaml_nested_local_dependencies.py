@@ -5,9 +5,11 @@ from __future__ import annotations
 import textwrap
 from pathlib import Path
 from typing import TYPE_CHECKING
+from unittest.mock import patch
 
 import pytest
 
+from unidep import _dependencies_parsing as parsing
 from unidep import parse_local_dependencies, parse_requirements
 
 from .helpers import maybe_as_toml
@@ -585,3 +587,76 @@ def test_shared_child_revisits_selected_groups_and_emits_fallback_once(
     assert parse_local_dependencies(selected, check_pip_installable=False) == {
         tmp_path: [tmp_path / "lib", tmp_path / "vendor"],
     }
+
+
+def test_growing_base_overrides_do_not_rewalk_a_shared_dependency_chain(
+    tmp_path: Path,
+) -> None:
+    # Each project adds a new fallback, then enters the same dependency chain.
+    # Count loads instead of timing the traversal, which is machine-dependent.
+    base = tmp_path / "base"
+    base.mkdir()
+    (base / "requirements.yaml").write_text("dependencies: [shared]\n")
+    roots = []
+    size = 12
+    for i in range(size):
+        project = tmp_path / f"project{i}"
+        project.mkdir()
+        file = project / "requirements.yaml"
+        file.write_text(
+            textwrap.dedent(f"""\
+            local_dependencies:
+              - {{local: ../external{i}, use: pypi, pypi: external{i}}}
+              - ../{"base" if i == 0 else f"project{i - 1}"}
+            """),
+        )
+        roots.append(f"./{project.name}")
+    root = tmp_path / "requirements.yaml"
+    root.write_text(f"local_dependencies: [{', '.join(roots)}]\n")
+
+    with patch.object(parsing, "_load", wraps=parsing._load) as load:
+        parsed = parse_requirements(root)
+        assert len(parsed.dependency_entries) == size + 1
+        assert load.call_count <= 2 * size + 1
+    with patch.object(parsing, "_load", wraps=parsing._load) as load:
+        assert (
+            len(parse_local_dependencies(root, check_pip_installable=False)[tmp_path])
+            == size + 1
+        )
+        assert load.call_count == size + 2
+
+
+def test_optional_cycle_does_not_keep_creating_new_scopes(tmp_path: Path) -> None:
+    child = tmp_path / "child"
+    child.mkdir()
+    root = tmp_path / "requirements.yaml"
+    root.write_text("dependencies: [app]\noptional_dependencies: {dev: [./child]}\n")
+    (child / "requirements.yaml").write_text(
+        "dependencies: [helper]\nlocal_dependencies: ['..[dev]']\n",
+    )
+    selected = Path(f"{root}[dev]")
+    assert set(parse_requirements(selected).requirements) == {"app", "helper"}
+    assert parse_local_dependencies(selected, check_pip_installable=False) == {
+        tmp_path: [child],
+    }
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_explicit_root_extra_and_nested_extra_both_emit_their_fallback(
+    tmp_path: Path,
+    *,
+    reverse: bool,
+) -> None:
+    app = tmp_path / "requirements.yaml"
+    app.write_text("local_dependencies: ['./child[dev]']\n")
+    child = tmp_path / "child"
+    child.mkdir()
+    (child / "requirements.yaml").write_text(
+        "optional_dependencies: {dev: [{local: ../vendor, use: pypi, pypi: vendor-runtime}]}\n",
+    )
+    roots = (app, Path(f"{child}[dev]"))
+    if reverse:
+        roots = roots[::-1]
+    parsed = parse_requirements(*roots)
+    assert set(parsed.requirements) == {"vendor-runtime"}
+    assert set(parsed.optional_dependencies["dev"]) == {"vendor-runtime"}
