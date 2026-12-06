@@ -12,6 +12,12 @@ jobs:
       matrix:
         python-version: ["3.9", "3.10", "3.11", "3.12"]
         platform: [ubuntu-latest, macos-latest, windows-latest]
+        exclude:
+          - python-version: "3.9"
+            platform: ubuntu-latest
+        include:
+          - python-version: "3.9"
+            platform: ubuntu-24.04
     runs-on: ${{ matrix.platform }}
     env:
       PYTHONIOENCODING: "utf8" # https://gist.github.com/NodeJSmith/e7e37f2d3f162456869f015f842bcf15
