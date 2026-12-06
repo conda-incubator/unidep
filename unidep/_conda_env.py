@@ -28,7 +28,12 @@ from unidep.platform_definitions import (
     Platform,
     Spec,
 )
-from unidep.utils import add_comment_to_file, build_pep508_environment_marker
+from unidep.utils import (
+    add_comment_to_file,
+    build_pep508_environment_marker,
+    format_pip_requirement,
+    split_pip_marker,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -74,11 +79,11 @@ def _extract_conda_pip_dependencies(
     platforms: list[Platform],
 ) -> tuple[
     dict[str, dict[Platform | None, Spec]],
-    dict[str, dict[Platform | None, Spec]],
+    dict[tuple[str, str], dict[Platform | None, Spec]],
 ]:
     """Extract dependencies using the shared conda-like selector."""
     conda: dict[str, dict[Platform | None, Spec]] = {}
-    pip: dict[str, dict[Platform | None, Spec]] = {}
+    pip: dict[tuple[str, str], dict[Platform | None, Spec]] = {}
     selected = collapse_selected_universals(
         select_conda_like_requirements(entries, platforms),
         platforms,
@@ -88,12 +93,16 @@ def _extract_conda_pip_dependencies(
             if candidate.source == "conda":
                 conda.setdefault(candidate.spec.name, {})[_platform] = candidate.spec
             else:
-                pip.setdefault(candidate.spec.name, {})[_platform] = candidate.spec
+                _, marker = split_pip_marker(candidate.spec.pin or "")
+                pip.setdefault((candidate.spec.name, marker), {})[_platform] = (
+                    candidate.spec
+                )
     return conda, pip
 
 
 def _ensure_sel_representable(
     platform_to_spec: dict[Platform | None, Spec],
+    platforms: Sequence[Platform],
 ) -> None:
     """Ensure selected specs can be represented with `sel(...)` selectors."""
     grouped: dict[CondaPlatform, list[tuple[Platform, Spec]]] = defaultdict(list)
@@ -102,6 +111,16 @@ def _ensure_sel_representable(
         grouped[_conda_sel(_platform)].append((_platform, spec))
 
     for conda_platform, platform_specs in grouped.items():
+        if any(
+            _conda_sel(platform) == conda_platform and platform not in platform_to_spec
+            for platform in platforms
+        ):
+            msg = (
+                f"Selected dependency '{platform_specs[0][1].name}' covers only some "
+                f"'{conda_platform}' platforms and cannot be represented with "
+                "`sel(...)`. Use selector='comment' instead."
+            )
+            raise ValueError(msg)
         keep_platform = platform_specs[0][0]
         unique_specs = list(dict.fromkeys(spec for _, spec in platform_specs))
         if len(unique_specs) > 1:
@@ -197,17 +216,21 @@ def create_conda_env_specification(  # noqa: C901, PLR0912, PLR0915
     conda, pip = _extract_conda_pip_dependencies(entries, resolved_platforms)
     normalized_pip_indices = normalize_pip_indices(pip_indices)
 
-    conda_deps: list[str | dict[str, str]] = CommentedSeq()
-    pip_deps: list[str] = CommentedSeq()
+    conda_deps = CommentedSeq()
+    pip_deps = CommentedSeq()
     for platform_to_spec in conda.values():
-        if len(platform_to_spec) > 1 and selector == "sel":
-            _ensure_sel_representable(platform_to_spec)
+        if selector == "sel" and None not in platform_to_spec:
+            _ensure_sel_representable(
+                platform_to_spec,
+                resolved_platforms,
+            )
         for _platform, spec in sorted(platform_to_spec.items()):
             dep_str = spec.name_with_pin()
             if len(resolved_platforms) != 1 and _platform is not None:
                 if selector == "sel":
                     sel = _conda_sel(_platform)
-                    dep_str = {f"sel({sel})": dep_str}  # type: ignore[assignment]
+                    conda_deps.append({f"sel({sel})": dep_str})
+                    continue
                 conda_deps.append(dep_str)
                 if selector == "comment":
                     _add_comment(conda_deps, _platform)
@@ -224,8 +247,7 @@ def create_conda_env_specification(  # noqa: C901, PLR0912, PLR0915
             if _platforms != [None] and len(resolved_platforms) != 1:
                 if selector == "sel":
                     marker = build_pep508_environment_marker(_platforms)  # type: ignore[arg-type]
-                    dep_str = f"{dep_str}; {marker}"
-                    pip_deps.append(dep_str)
+                    pip_deps.append(format_pip_requirement(dep_str, marker))
                 else:
                     assert selector == "comment"
                     # We can only add comments with a single platform because
@@ -233,10 +255,10 @@ def create_conda_env_specification(  # noqa: C901, PLR0912, PLR0915
                     # should be spread into two lines, one with [linux] and the
                     # other with [win].
                     for _platform in _platforms:
-                        pip_deps.append(dep_str)
+                        pip_deps.append(format_pip_requirement(dep_str))
                         _add_comment(pip_deps, cast("Platform", _platform))
             else:
-                pip_deps.append(dep_str)
+                pip_deps.append(format_pip_requirement(dep_str))
 
     return CondaEnvironmentSpec(
         channels,

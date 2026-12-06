@@ -10,9 +10,12 @@ import hashlib
 import os
 import sys
 from collections import defaultdict
+from collections.abc import Mapping
+from itertools import count
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
+from packaging.requirements import Requirement
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.version import Version
 from ruamel.yaml import YAML
@@ -31,11 +34,13 @@ from unidep.utils import (
     parse_package_str,
     selector_from_comment,
     split_path_and_extras,
+    split_pip_marker,
     unidep_configured_in_toml,
     warn,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator, Sequence
     from typing import Literal
 
 
@@ -78,10 +83,12 @@ def find_requirements_files(
 
 
 def _extract_first_comment(
-    commented_map: CommentedMap,
+    commented_map: Sequence[Any] | dict[str, Any],
     index_or_key: int | str,
 ) -> str | None:
-    """Extract the first comment from a CommentedMap."""
+    """Extract the first comment from a round-trip YAML container."""
+    if not isinstance(commented_map, (CommentedMap, CommentedSeq)):
+        return None
     comments = commented_map.ca.items.get(index_or_key, None)
     if comments is None:
         return None
@@ -104,7 +111,7 @@ def _identifier(identifier: int, selector: str | None) -> str:
 
 def _parse_dependency(
     dependency: str,
-    dependencies: CommentedMap,
+    dependencies: Sequence[Any] | dict[str, Any],
     index_or_key: int | str,
     which: Literal["conda", "pip", "both"],
     identifier: int,
@@ -113,17 +120,19 @@ def _parse_dependency(
     skip_dependencies: list[str],
 ) -> list[Spec]:
     name, pin, selector = parse_package_str(dependency)
+    marker = ""
+    if which == "pip" and pin:
+        pin_str, marker = split_pip_marker(pin)
+        pin = pin_str or None
     if name in ignore_pins:
         pin = None
     if name in skip_dependencies:
         return []
     if name in overwrite_pins:
         pin = overwrite_pins[name]
-    comment = (
-        _extract_first_comment(dependencies, index_or_key)
-        if isinstance(dependencies, (CommentedMap, CommentedSeq))
-        else None
-    )
+    if marker:
+        pin = f"{pin or ''} ; {marker}".lstrip()
+    comment = _extract_first_comment(dependencies, index_or_key)
     if comment and selector is None:
         selector = selector_from_comment(comment)
     identifier_hash = _identifier(identifier, selector)
@@ -177,8 +186,12 @@ class Requirements(NamedTuple):
 
 class _LoadedRequirementData(NamedTuple):
     data: dict[str, Any]
-    path_with_extras: PathWithExtras
+    path: Path
     local_dependency_chain: tuple[Path, ...]
+    include_base: bool
+    is_nested: bool
+    optional_groups: dict[str, list[Any]]
+    pypi_dependencies: dict[str | None, list[dict[str, str]]]
 
 
 def _parse_overwrite_pins(overwrite_pins: list[str]) -> dict[str, str | None]:
@@ -201,7 +214,7 @@ def _check_requires_unidep(data: dict[str, Any], path: Path) -> None:
         msg = f"`requires_unidep` in `{path}` must start with a version operator."
         raise ValueError(msg)
     try:
-        specifier = SpecifierSet(requirement)
+        specifier = SpecifierSet(requirement, prereleases=True)
     except InvalidSpecifier as err:
         msg = f"Invalid `requires_unidep` in `{path}`: {requirement!r}."
         raise ValueError(msg) from err
@@ -236,31 +249,61 @@ def _collect_pip_indices(data: dict[str, Any]) -> list[str]:
     return indices
 
 
+def _require_config_type(value: object, expected: type, field: str, path: Path) -> None:
+    if not isinstance(value, expected):
+        msg = f"{field} in `{path}` must be a {expected.__name__.lower()}."
+        raise ValueError(msg)  # noqa: TRY004 - Invalid configuration content.
+
+
+def _validate_config(data: dict[str, Any], path: Path) -> None:
+    _require_config_type(data, Mapping, "UniDep configuration", path)
+    _check_requires_unidep(data, path)
+    for key in (
+        "channels",
+        "dependencies",
+        "includes",
+        "local_dependencies",
+        "platforms",
+    ):
+        _require_config_type(data.get(key, []), list, f"`{key}`", path)
+    optional = data.get("optional_dependencies")
+    if optional is not None:
+        _require_config_type(optional, Mapping, "`optional_dependencies`", path)
+        for group, deps in optional.items():
+            _require_config_type(
+                deps,
+                list,
+                f"Optional dependency group `{group}`",
+                path,
+            )
+
+
 @functools.lru_cache
 def _load(p: Path, yaml: YAML) -> dict[str, Any]:
+    project_dependencies: list[str] = []
     if p.suffix == ".toml":
         with p.open("rb") as f:
             pyproject = tomllib.load(f)
-            project_dependencies = pyproject.get("project", {}).get("dependencies", [])
-            unidep_cfg = pyproject["tool"]["unidep"]
-            _check_requires_unidep(unidep_cfg, p)
-            if not project_dependencies:
-                return unidep_cfg
-            unidep_dependencies = unidep_cfg.setdefault("dependencies", [])
-            project_dependency_handling = unidep_cfg.get(
-                "project_dependency_handling",
-                "ignore",
-            )
-            _add_project_dependencies(
-                project_dependencies,
-                unidep_dependencies,
-                project_dependency_handling,
-            )
-            return unidep_cfg
-    with p.open() as f:
-        data = yaml.load(f)
-        _check_requires_unidep(data, p)
-        return data
+        project = pyproject.get("project", {})
+        _require_config_type(project, Mapping, "`[project]`", p)
+        project_dependencies = project.get("dependencies", [])
+        _require_config_type(project_dependencies, list, "`[project].dependencies`", p)
+        tool = pyproject.get("tool", {})
+        _require_config_type(tool, Mapping, "`[tool]`", p)
+        data = tool["unidep"]
+    else:
+        with p.open() as f:
+            data = yaml.load(f)
+    _validate_config(data, p)
+    if data.get("optional_dependencies") is None:
+        data.pop("optional_dependencies", None)
+    if project_dependencies:
+        _add_project_dependencies(
+            project_dependencies,
+            data.setdefault("dependencies", []),
+            data.get("project_dependency_handling", "ignore"),
+        )
+    return data
 
 
 def _add_project_dependencies(
@@ -269,16 +312,20 @@ def _add_project_dependencies(
     project_dependency_handling: Literal["same-name", "pip-only", "ignore"],
 ) -> None:
     """Add project dependencies to unidep dependencies based on the chosen handling."""
-    if project_dependency_handling == "same-name":
-        unidep_dependencies.extend(project_dependencies)
-    elif project_dependency_handling == "pip-only":
-        unidep_dependencies.extend([{"pip": dep} for dep in project_dependencies])
-    elif project_dependency_handling != "ignore":
+    if project_dependency_handling == "ignore":
+        return
+    if project_dependency_handling not in {"same-name", "pip-only"}:
         msg = (
             f"Invalid `project_dependency_handling` value: {project_dependency_handling}."  # noqa: E501
             " Must be one of 'same-name', 'pip-only', 'ignore'."
         )
         raise ValueError(msg)
+    for dep in project_dependencies:
+        requirement = Requirement(dep)
+        if project_dependency_handling == "pip-only" or requirement.marker:
+            unidep_dependencies.append({"pip": str(requirement)})
+        else:
+            unidep_dependencies.append(dep)
 
 
 def _parse_local_dependency_item(item: str | dict[str, str]) -> LocalDependency:
@@ -330,7 +377,7 @@ def get_local_dependencies(data: dict[str, Any]) -> list[LocalDependency]:
 
 
 def _to_path_with_extras(
-    paths: list[Path],
+    paths: Sequence[Path],
     extras: list[list[str]] | Literal["*"] | None,
 ) -> list[PathWithExtras]:
     if isinstance(extras, (list, tuple)) and len(extras) != len(paths):
@@ -357,147 +404,101 @@ def _to_path_with_extras(
     return [PathWithExtras(p.path, e) for p, e in zip(paths_with_extras, extras)]
 
 
+def _selected_optional_groups(
+    data: dict[str, Any],
+    extras: list[str],
+) -> dict[str, list[Any]]:
+    return {
+        group: deps
+        for group, deps in data.get("optional_dependencies", {}).items()
+        if group in extras or "*" in extras
+    }
+
+
+def _optional_local_dependency(item: Any) -> LocalDependency | None:
+    if isinstance(item, str) and _str_is_path_like(item):
+        return LocalDependency(local=item, pypi=None, use="local")
+    return None
+
+
+def _optional_local_dependencies(deps: list[Any]) -> list[LocalDependency]:
+    return [local for dep in deps if (local := _optional_local_dependency(dep))]
+
+
 def _update_data_structures(
     *,
     path_with_extras: PathWithExtras,
-    loaded_data: list[_LoadedRequirementData],  # modified in place
-    all_extras: list[list[str]],  # modified in place
-    seen: set[PathWithExtras],  # modified in place
+    loaded_data: list[_LoadedRequirementData],
+    seen: dict[Path, set[str]],
     yaml: YAML,
     is_nested: bool,
-    local_dependency_overrides: dict[Path, LocalDependency],
+    overrides: dict[Path, LocalDependency],
     local_dependency_chain: tuple[Path, ...] = (),
     include_local_dependencies: bool = True,
+    root_local_dependencies: dict[str | None, list[LocalDependency]] | None = None,
     verbose: bool = False,
 ) -> None:
+    path = path_with_extras.path
     if verbose:
         print(f"📄 Parsing `{path_with_extras.path_with_extras}`")
-    data = _load(path_with_extras.path, yaml)
+    data = _load(path, yaml)
+    optional_groups = _selected_optional_groups(data, path_with_extras.extras)
+    resolved = path.resolve()
+    include_base = resolved not in seen
+    seen_groups = seen.setdefault(resolved, set())
+    if is_nested:
+        optional_groups = {
+            group: deps
+            for group, deps in optional_groups.items()
+            if group not in seen_groups
+        }
+        if not include_base and not optional_groups:
+            return
+        # Root extras emit separately; a nested reference may still require them.
+        seen_groups.update(optional_groups)
+    pypi_dependencies: dict[str | None, list[dict[str, str]]] = {}
     loaded_data.append(
         _LoadedRequirementData(
-            data=data,
-            path_with_extras=path_with_extras,
-            local_dependency_chain=local_dependency_chain,
+            data,
+            path,
+            local_dependency_chain,
+            include_base,
+            is_nested,
+            optional_groups,
+            pypi_dependencies,
         ),
     )
-    _move_local_optional_dependencies_to_local_dependencies(
-        data=data,  # modified in place
-        path_with_extras=path_with_extras,
-        verbose=verbose,
-    )
-    if not is_nested:
-        all_extras.append(path_with_extras.extras)
-    else:
-        # When nested, the extras that are specified in the
-        # local_dependencies section should be moved to the main dependencies
-        # because they are not optional if specified in the file. Only
-        # the top-level extras are optional.
-        all_extras.append([])
-        _move_optional_dependencies_to_dependencies(
-            data=data,  # modified in place
-            path_with_extras=path_with_extras,
-            verbose=verbose,
-        )
 
-    seen.add(path_with_extras.resolved())
-
-    # Handle "local_dependencies" (or old name "includes", changed in 0.42.0)
-    for effective_local_dep in _effective_local_dependencies(
-        data=data,
-        base_dir=path_with_extras.path.parent,
-        overrides=local_dependency_overrides,
+    for group, local_dependencies in _local_dependencies_by_group(
+        data,
+        optional_groups,
+        base_dir=path.parent,
+        overrides=overrides,
+        include_base=include_base,
     ):
-        if effective_local_dep.use == "skip":
-            continue
-        if effective_local_dep.use == "pypi":
-            _append_pip_dependency_from_local(
-                data=data,
-                local_dependency=effective_local_dep,
-            )
-            continue
-        if not include_local_dependencies:
-            continue
-        # NOTE: The current function calls _add_local_dependencies,
-        # which calls the current function recursively
-        _add_local_dependencies(
-            local_dependency=effective_local_dep.local,
-            path_with_extras=path_with_extras,
-            loaded_data=loaded_data,  # modified in place
-            all_extras=all_extras,  # modified in place
-            seen=seen,  # modified in place
-            yaml=yaml,
-            local_dependency_overrides=local_dependency_overrides,
-            local_dependency_chain=(
-                *local_dependency_chain,
-                path_with_extras.path.resolve(),
-            ),
-            include_local_dependencies=include_local_dependencies,
-            verbose=verbose,
-        )
-
-
-def _move_optional_dependencies_to_dependencies(
-    data: dict[str, Any],
-    path_with_extras: PathWithExtras,
-    *,
-    verbose: bool = False,
-) -> None:
-    optional_dependencies = data.pop("optional_dependencies", {})
-    for extra in path_with_extras.extras:
-        if extra == "*":
-            # If "*" is specified, include all optional dependencies
-            for opt_deps in optional_dependencies.values():
-                data.setdefault("dependencies", []).extend(opt_deps)
-            if verbose:
-                print(
-                    "📄 Moving all optional dependencies to main dependencies"
-                    f" for `{path_with_extras.path_with_extras}`",
+        if root_local_dependencies is not None:
+            root_local_dependencies[group] = local_dependencies
+        for effective_local_dep in local_dependencies:
+            if effective_local_dep.use == "pypi":
+                assert effective_local_dep.pypi is not None
+                pypi_dependencies.setdefault(group, []).append(
+                    {"pip": effective_local_dep.pypi},
                 )
-        elif extra in optional_dependencies:
-            data.setdefault("dependencies", []).extend(optional_dependencies[extra])
-            if verbose:
-                print(
-                    f"📄 Moving `{extra}` optional dependencies to main dependencies"
-                    f" for `{path_with_extras.path_with_extras}`",
+            elif (
+                effective_local_dep.use == "local"
+                and include_local_dependencies
+                and (group is None or root_local_dependencies is None)
+            ):
+                _add_local_dependencies(
+                    local_dependency=effective_local_dep.local,
+                    path=path,
+                    loaded_data=loaded_data,
+                    seen=seen,
+                    yaml=yaml,
+                    overrides=overrides,
+                    local_dependency_chain=(*local_dependency_chain, resolved),
+                    verbose=verbose,
                 )
-
-
-def _move_local_optional_dependencies_to_local_dependencies(
-    *,
-    data: dict[str, Any],  # modified in place
-    path_with_extras: PathWithExtras,
-    verbose: bool = False,
-) -> None:
-    # Move local dependencies from `optional_dependencies` to `local_dependencies`
-    extras = path_with_extras.extras
-    if "*" in extras:
-        extras = list(data.get("optional_dependencies", {}).keys())
-
-    optional_dependencies = data.get("optional_dependencies", {})
-    for extra in extras:
-        moved = set()
-        for dep in optional_dependencies.get(extra, []):
-            if isinstance(dep, dict):
-                # This is a {"pip": "package"} and/or {"conda": "package"} dependency
-                continue
-            if _str_is_path_like(dep):
-                if verbose:
-                    print(
-                        f"📄 Moving `{dep}` from the `{extra}` section in"
-                        " `optional_dependencies` to `local_dependencies`",
-                    )
-                data.setdefault("local_dependencies", []).append(dep)
-                moved.add(dep)
-        for dep in moved:
-            extras = optional_dependencies[extra]  # key must exist if moved non-empty
-            extras.pop(extras.index(dep))
-
-    # Remove empty optional_dependencies sections
-    to_delete = [extra for extra, deps in optional_dependencies.items() if not deps]
-    for extra in to_delete:
-        if verbose:
-            print(f"📄 Removing empty `{extra}` section from `optional_dependencies`")
-        optional_dependencies.pop(extra)
 
 
 def _resolve_local_dependency_path(base_dir: Path, local: str) -> Path:
@@ -548,13 +549,12 @@ def _apply_local_dependency_override(
 
 
 def _effective_local_dependencies(
+    local_dependencies: Sequence[LocalDependency],
     *,
-    data: dict[str, Any],
     base_dir: Path,
     overrides: dict[Path, LocalDependency],
 ) -> list[LocalDependency]:
     """Return local dependencies after applying global ``use`` overrides."""
-    local_dependencies = get_local_dependencies(data)
     for local_dep_obj in local_dependencies:
         if local_dep_obj.use != "local":
             _apply_local_dependency_override(
@@ -572,37 +572,53 @@ def _effective_local_dependencies(
     ]
 
 
-def _append_pip_dependency_from_local(
-    *,
+def _local_dependencies_by_group(
     data: dict[str, Any],
-    local_dependency: LocalDependency,
-) -> None:
-    assert local_dependency.pypi is not None
-    dependency_entry: str | dict[str, str]
-    dependency_entry = {"pip": local_dependency.pypi}
-    data.setdefault("dependencies", []).append(dependency_entry)
+    optional_groups: dict[str, list[Any]],
+    *,
+    base_dir: Path,
+    overrides: dict[Path, LocalDependency],
+    include_base: bool = True,
+) -> Iterator[tuple[str | None, list[LocalDependency]]]:
+    """Resolve base dependencies before optional paths, using the same overrides."""
+    if include_base:
+        yield (
+            None,
+            _effective_local_dependencies(
+                get_local_dependencies(data),
+                base_dir=base_dir,
+                overrides=overrides,
+            ),
+        )
+    for group, deps in optional_groups.items():
+        yield (
+            group,
+            _effective_local_dependencies(
+                _optional_local_dependencies(deps),
+                base_dir=base_dir,
+                overrides=overrides,
+            ),
+        )
 
 
 def _add_local_dependencies(
     *,
     local_dependency: str,
-    path_with_extras: PathWithExtras,
+    path: Path,
     loaded_data: list[_LoadedRequirementData],
-    all_extras: list[list[str]],
-    seen: set[PathWithExtras],
+    seen: dict[Path, set[str]],
     yaml: YAML,
-    local_dependency_overrides: dict[Path, LocalDependency],
+    overrides: dict[Path, LocalDependency],
     local_dependency_chain: tuple[Path, ...] = (),
-    include_local_dependencies: bool = True,
     verbose: bool = False,
 ) -> None:
     requirements_dep_file = _try_parse_local_dependency_requirement_file(
-        base_dir=path_with_extras.path.parent,
+        base_dir=path.parent,
         local_dependency=local_dependency,
     )
     if requirements_dep_file is None:
         local_path, _ = split_path_and_extras(local_dependency)
-        abs_local = (path_with_extras.path.parent / local_path).resolve()
+        abs_local = (path.parent / local_path).resolve()
         if verbose and abs_local.suffix in (".whl", ".zip") and abs_local.exists():
             print(
                 f"⚠️  Local dependency `{local_dependency}` is a wheel or zip file. "
@@ -611,21 +627,17 @@ def _add_local_dependencies(
                 "detect its dependencies.",
             )
         return
-    if requirements_dep_file.resolved() in seen:
-        return  # Avoids circular local_dependencies
     if verbose:
         print(f"📄 Parsing `{local_dependency}` from `local_dependencies`")
     _update_data_structures(
         path_with_extras=requirements_dep_file,
         loaded_data=loaded_data,  # modified in place
-        all_extras=all_extras,  # modified in place
         seen=seen,  # modified in place
         yaml=yaml,
         verbose=verbose,
         is_nested=True,
-        local_dependency_overrides=local_dependency_overrides,
+        overrides=overrides,
         local_dependency_chain=local_dependency_chain,
-        include_local_dependencies=include_local_dependencies,
     )
 
 
@@ -664,31 +676,51 @@ def parse_requirements(
         traversed.
 
     """
-    paths_with_extras = _to_path_with_extras(paths, extras)  # type: ignore[arg-type]
+    return _parse_requirements_internal(
+        *paths,
+        ignore_pins=ignore_pins,
+        overwrite_pins=overwrite_pins,
+        skip_dependencies=skip_dependencies,
+        verbose=verbose,
+        extras=extras,
+        include_local_dependencies=include_local_dependencies,
+    )
+
+
+def _parse_requirements_internal(
+    *paths: Path,
+    ignore_pins: list[str] | None = None,
+    overwrite_pins: list[str] | None = None,
+    skip_dependencies: list[str] | None = None,
+    verbose: bool = False,
+    extras: list[list[str]] | Literal["*"] | None = None,
+    include_local_dependencies: bool = True,
+    root_local_dependencies: dict[str | None, list[LocalDependency]] | None = None,
+    overrides: dict[Path, LocalDependency] | None = None,
+    identifiers: Iterator[int] | None = None,
+) -> ParsedRequirements:
+    paths_with_extras = _to_path_with_extras(paths, extras)
     ignore_pins = ignore_pins or []
     skip_dependencies = skip_dependencies or []
     overwrite_pins_map = _parse_overwrite_pins(overwrite_pins or [])
 
-    # `loaded_data` and `all_extras` are lists of the same length
     loaded_data: list[_LoadedRequirementData] = []
-    all_extras: list[list[str]] = []
-    seen: set[PathWithExtras] = set()
-    local_dependency_overrides: dict[Path, LocalDependency] = {}
+    seen: dict[Path, set[str]] = {}
+    if overrides is None:
+        overrides = {}
     yaml = YAML(typ="rt")  # Might be unused if all are TOML files
     for path_with_extras in paths_with_extras:
         _update_data_structures(
             path_with_extras=path_with_extras,
             loaded_data=loaded_data,  # modified in place
-            all_extras=all_extras,  # modified in place
             seen=seen,  # modified in place
             yaml=yaml,
             verbose=verbose,
             is_nested=False,
-            local_dependency_overrides=local_dependency_overrides,
+            overrides=overrides,
             include_local_dependencies=include_local_dependencies,
+            root_local_dependencies=root_local_dependencies,
         )
-
-    assert len(loaded_data) == len(all_extras)
 
     # Parse the requirements from loaded data
     requirements: dict[str, list[Spec]] = defaultdict(list)
@@ -701,42 +733,41 @@ def parse_requirements(
     pip_indices: list[str] = []  # Preserve order, first is primary
     platforms: set[Platform] = set()
 
-    identifier = -1
-    for loaded, _extras in zip(loaded_data, all_extras):
+    if identifiers is None:
+        identifiers = count()
+    for loaded in loaded_data:
         data = loaded.data
-        channels.update(data.get("channels", []))
-        # Collect pip_indices, maintaining order and avoiding duplicates.
-        for index in _collect_pip_indices(data):
-            if index and index not in pip_indices:
-                pip_indices.append(index)
-        platforms.update(data.get("platforms", []))
-        if "dependencies" in data:
-            identifier = _add_dependencies(
-                data["dependencies"],
-                requirements,  # modified in place
-                dependency_entries,  # modified in place
-                identifier,
+        if loaded.include_base:
+            channels.update(data.get("channels", []))
+            for index in _collect_pip_indices(data):
+                if index not in pip_indices:
+                    pip_indices.append(index)
+            platforms.update(data.get("platforms", []))
+        for group, deps in _requirement_sequences(loaded):
+            target_specs = requirements
+            target_entries = dependency_entries
+            if group is not None and not loaded.is_nested:
+                if not any(_optional_local_dependency(dep) is None for dep in deps):
+                    if verbose and group not in loaded.pypi_dependencies:
+                        print(
+                            f"📄 Removing empty `{group}` section from "
+                            "`optional_dependencies`",
+                        )
+                    continue
+                target_specs = optional_dependencies[group]
+                target_entries = optional_dependency_entries[group]
+            _add_dependencies(
+                deps,
+                target_specs,
+                target_entries,
+                identifiers,
                 ignore_pins,
                 overwrite_pins_map,
                 skip_dependencies,
-                source_file=loaded.path_with_extras.path,
+                optional_group=group,
+                source_file=loaded.path,
                 local_dependency_chain=loaded.local_dependency_chain,
             )
-        for opt_name, opt_deps in data.get("optional_dependencies", {}).items():
-            if opt_name in _extras or "*" in _extras:
-                identifier = _add_dependencies(
-                    opt_deps,
-                    optional_dependencies[opt_name],  # modified in place
-                    optional_dependency_entries[opt_name],  # modified in place
-                    identifier,
-                    ignore_pins,
-                    overwrite_pins_map,
-                    skip_dependencies,
-                    is_optional=True,
-                    optional_group=opt_name,
-                    source_file=loaded.path_with_extras.path,
-                    local_dependency_chain=loaded.local_dependency_chain,
-                )
 
     return ParsedRequirements(
         sorted(channels),
@@ -749,16 +780,23 @@ def parse_requirements(
     )
 
 
+def _requirement_sequences(
+    loaded: _LoadedRequirementData,
+) -> Iterator[tuple[str | None, Sequence[str | dict[str, str]]]]:
+    """Yield original dependency lists and PyPI fallbacks."""
+    if loaded.include_base:
+        yield None, loaded.data.get("dependencies", [])
+    yield from loaded.pypi_dependencies.items()
+    yield from loaded.optional_groups.items()
+
+
 def _str_is_path_like(s: str) -> bool:
     """Check if a string is path-like."""
     return os.path.sep in s or "/" in s or s.startswith(".")
 
 
-def _check_allowed_local_dependency(name: str, is_optional: bool) -> None:  # noqa: FBT001
+def _check_allowed_local_dependency(name: str) -> None:
     if _str_is_path_like(name):
-        # There should not be path-like dependencies in the optional_dependencies
-        # section after _move_local_optional_dependencies_to_local_dependencies.
-        assert not is_optional
         msg = (
             f"Local dependencies (`{name}`) are not allowed in `dependencies`."
             " Use the `local_dependencies` section instead."
@@ -767,21 +805,22 @@ def _check_allowed_local_dependency(name: str, is_optional: bool) -> None:  # no
 
 
 def _add_dependencies(
-    dependencies: list[str],
+    dependencies: Sequence[str | dict[str, str]],
     requirements: dict[str, list[Spec]],  # modified in place
     dependency_entries: list[DependencyEntry],  # modified in place
-    identifier: int,
+    identifiers: Iterator[int],
     ignore_pins: list[str],
     overwrite_pins_map: dict[str, str | None],
     skip_dependencies: list[str],
     *,
-    is_optional: bool = False,
     optional_group: str | None = None,
     source_file: Path,
     local_dependency_chain: tuple[Path, ...] = (),
-) -> int:
+) -> None:
     for i, dep in enumerate(dependencies):
-        identifier += 1
+        if optional_group is not None and _optional_local_dependency(dep):
+            continue
+        identifier = next(identifiers)
         origin = DependencyOrigin(
             source_file=source_file,
             dependency_index=i + 1,
@@ -802,8 +841,8 @@ def _add_dependencies(
             if not specs:
                 continue
             for spec in specs:
-                _check_allowed_local_dependency(spec.name, is_optional)
-                requirements[spec.name].append(spec)
+                _check_allowed_local_dependency(spec.name)
+                requirements.setdefault(spec.name, []).append(spec)
             dependency_entries.append(
                 DependencyEntry(
                     identifier=specs[0].identifier
@@ -833,8 +872,8 @@ def _add_dependencies(
                 if not specs:
                     continue
                 for spec in specs:
-                    _check_allowed_local_dependency(spec.name, is_optional)
-                    requirements[spec.name].append(spec)
+                    _check_allowed_local_dependency(spec.name)
+                    requirements.setdefault(spec.name, []).append(spec)
                     if spec.which == "conda":
                         conda_spec = spec
                     else:
@@ -859,7 +898,6 @@ def _add_dependencies(
                     origin=origin,
                 ),
             )
-    return identifier
 
 
 # Alias for backwards compatibility
@@ -867,48 +905,46 @@ parse_yaml_requirements = parse_requirements
 
 
 def _extract_local_dependencies(  # noqa: PLR0912
-    path: Path,
+    path_with_extras: PathWithExtras,
     base_path: Path,
-    processed: set[Path],
+    processed: set[PathWithExtras],
     dependencies: dict[str, set[str]],
     *,
     check_pip_installable: bool = True,
     verbose: bool = False,
     raise_if_missing: bool = True,
     warn_non_managed: bool = True,
-    local_dependency_overrides: dict[Path, LocalDependency],
+    overrides: dict[Path, LocalDependency],
 ) -> None:
-    path, extras = parse_folder_or_filename(path)
-    if path in processed:
+    key = path_with_extras.resolved()
+    if key in processed:
         return
-    processed.add(path)
+    processed.add(key)
+    path, extras = path_with_extras
     yaml = YAML(typ="safe")
     data = _load(path, yaml)
-    _move_local_optional_dependencies_to_local_dependencies(
-        data=data,  # modified in place
-        path_with_extras=PathWithExtras(path, extras),
-        verbose=verbose,
-    )
-    for effective_local_dep in _effective_local_dependencies(
-        data=data,
+    local_dependencies = _local_dependencies_by_group(
+        data,
+        _selected_optional_groups(data, extras),
         base_dir=path.parent,
-        overrides=local_dependency_overrides,
-    ):
+        overrides=overrides,
+    )
+    for effective_local_dep in (dep for _, deps in local_dependencies for dep in deps):
         if effective_local_dep.use != "local":
             continue
         local_dependency = effective_local_dep.local
         assert not os.path.isabs(local_dependency)  # noqa: PTH117
         local_path, extras = split_path_and_extras(local_dependency)
         abs_local = (path.parent / local_path).resolve()
-        if abs_local.suffix in (".whl", ".zip"):
-            if verbose:
-                print(f"🔗 Adding `{local_dependency}` from `local_dependencies`")
-            dependencies[str(base_path)].add(str(abs_local))
-            continue
         if not abs_local.exists():
             if raise_if_missing:
                 msg = f"File `{abs_local}` not found."
                 raise FileNotFoundError(msg)
+            continue
+        if abs_local.suffix in (".whl", ".zip"):
+            if verbose:
+                print(f"🔗 Adding `{local_dependency}` from `local_dependencies`")
+            dependencies[str(base_path)].add(str(abs_local))
             continue
 
         try:
@@ -955,14 +991,14 @@ def _extract_local_dependencies(  # noqa: PLR0912
             continue
 
         project_path = str(requirements_path.parent)
-        if project_path == str(base_path):
-            continue
-        if not check_pip_installable or is_pip_installable(requirements_path.parent):
+        if project_path != str(base_path) and (
+            not check_pip_installable or is_pip_installable(requirements_path.parent)
+        ):
             dependencies[str(base_path)].add(project_path)
         if verbose:
             print(f"🔗 Adding `{requirements_path}` from `local_dependencies`")
         _extract_local_dependencies(
-            requirements_path,
+            PathWithExtras(requirements_path, extras),
             base_path,
             processed,
             dependencies,
@@ -970,7 +1006,7 @@ def _extract_local_dependencies(  # noqa: PLR0912
             verbose=verbose,
             raise_if_missing=raise_if_missing,
             warn_non_managed=warn_non_managed,
-            local_dependency_overrides=local_dependency_overrides,
+            overrides=overrides,
         )
 
 
@@ -989,22 +1025,22 @@ def parse_local_dependencies(
     name of the project folder => list of `Path`s of local dependencies folders.
     """  # noqa: E501
     dependencies: dict[str, set[str]] = defaultdict(set)
-    local_dependency_overrides: dict[Path, LocalDependency] = {}
+    overrides: dict[Path, LocalDependency] = {}
 
     for p in paths:
         if verbose:
             print(f"🔗 Analyzing dependencies in `{p}`")
-        base_path = p.resolve().parent
+        path_with_extras = parse_folder_or_filename(p)
         _extract_local_dependencies(
-            path=p,
-            base_path=base_path,
+            path_with_extras=path_with_extras,
+            base_path=path_with_extras.path.resolve().parent,
             processed=set(),
             dependencies=dependencies,
             check_pip_installable=check_pip_installable,
             verbose=verbose,
             raise_if_missing=raise_if_missing,
             warn_non_managed=warn_non_managed,
-            local_dependency_overrides=local_dependency_overrides,
+            overrides=overrides,
         )
 
     return {
@@ -1024,27 +1060,37 @@ def yaml_to_toml(yaml_path: Path) -> str:
         )
         raise ImportError(msg) from None
     yaml = YAML(typ="rt")
-    data = _load(yaml_path, yaml)
+    data = dict(_load(yaml_path, yaml))
     data.pop("name", None)
-    dependencies = data.get("dependencies", [])
-    for i, dep in enumerate(dependencies):
-        if isinstance(dep, str):
-            comment = _extract_first_comment(dependencies, i)
-            if comment is not None:
-                selector = selector_from_comment(comment)
-                if selector is not None:
-                    dependencies[i] = f"{dep}:{selector}"
-            continue
-        assert isinstance(dep, dict)
-        for which in ["conda", "pip"]:
-            if which in dep:
-                comment = _extract_first_comment(dep, which)
-                if comment is not None:
-                    selector = selector_from_comment(comment)
-                    if selector is not None:
-                        dep[which] = f"{dep[which]}:{selector}"
-
+    if "dependencies" in data:
+        data["dependencies"] = _inline_yaml_selectors(data["dependencies"])
+    if "optional_dependencies" in data:
+        data["optional_dependencies"] = {
+            group: _inline_yaml_selectors(deps)
+            for group, deps in data["optional_dependencies"].items()
+        }
     return tomli_w.dumps({"tool": {"unidep": data}})
+
+
+def _inline_yaml_selectors(dependencies: list[Any]) -> list[Any]:
+    def _inline(
+        dep: str,
+        container: Sequence[Any] | dict[str, Any],
+        key: int | str,
+    ) -> str:
+        comment = _extract_first_comment(container, key)
+        selector = selector_from_comment(comment) if comment else None
+        return f"{dep}:{selector}" if selector else dep
+
+    return [
+        _inline(dep, dependencies, i)
+        if isinstance(dep, str)
+        else {
+            key: _inline(value, dep, key) if key in {"conda", "pip"} else value
+            for key, value in dep.items()
+        }
+        for i, dep in enumerate(dependencies)
+    ]
 
 
 def _is_empty_git_submodule(path: Path) -> bool:

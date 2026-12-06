@@ -2,38 +2,46 @@
 
 from __future__ import annotations
 
-from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pytest
+from ruamel.yaml import YAML
 
 from unidep._dependencies_parsing import (
     _is_empty_git_submodule,
-    _move_optional_dependencies_to_dependencies,
+    _load,
     parse_requirements,
 )
-from unidep.utils import PathWithExtras
+from unidep._doctor import _check_project_local_dependencies
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
-def test_move_optional_dependencies_star_promotes_all_groups(
-    capsys: pytest.CaptureFixture[str],
+def test_cached_data_remains_unchanged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    data = {
-        "dependencies": ["numpy"],
-        "optional_dependencies": {
-            "dev": ["pytest"],
-            "docs": ["sphinx"],
-        },
-    }
-
-    _move_optional_dependencies_to_dependencies(
-        data,
-        PathWithExtras(Path("requirements.yaml"), ["*"]),
-        verbose=True,
+    req_file = tmp_path / "requirements.yaml"
+    req_file.write_text(
+        "dependencies: [numpy]\n"
+        "local_dependencies: [{local: ../dep, use: pypi, pypi: remote-dep}]\n"
+        "optional_dependencies: {dev: [pytest, ../dev]}\n",
     )
-
-    assert data["dependencies"] == ["numpy", "pytest", "sphinx"]
-    assert "optional_dependencies" not in data
-    assert "Moving all optional dependencies" in capsys.readouterr().out
+    yaml = YAML(typ="rt")
+    monkeypatch.setattr("unidep._dependencies_parsing.YAML", lambda **_: yaml)
+    cached = _load(req_file, yaml)
+    result = parse_requirements(req_file, extras="*")
+    assert set(result.requirements) == {"numpy", "remote-dep"}
+    assert set(result.optional_dependencies["dev"]) == {"pytest"}
+    assert _load(req_file, yaml) is cached
+    assert cached == {
+        "dependencies": ["numpy"],
+        "local_dependencies": [
+            {"local": "../dep", "use": "pypi", "pypi": "remote-dep"},
+        ],
+        "optional_dependencies": {"dev": ["pytest", "../dev"]},
+    }
 
 
 def test_parse_requirements_skips_empty_paired_dependency_after_filtering(
@@ -156,3 +164,98 @@ def test_parse_requirements_rejects_requires_unidep_without_operator(
 
     with pytest.raises(ValueError, match="must start with a version operator"):
         parse_requirements(req_file)
+
+
+def test_requires_unidep_accepts_prerelease_in_range(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("unidep._dependencies_parsing.__version__", "3.5.0rc1")
+    path = tmp_path / "requirements.yaml"
+    path.write_text('requires_unidep: ">=3.4"\ndependencies: [numpy]\n')
+    assert "numpy" in parse_requirements(path).requirements
+
+
+def test_requires_unidep_checks_version_before_future_schema(tmp_path: Path) -> None:
+    path = tmp_path / "requirements.yaml"
+    path.write_text('requires_unidep: ">=99"\nfuture_key: true\ndependencies: {}\n')
+    with pytest.raises(RuntimeError, match="Upgrade unidep"):
+        parse_requirements(path)
+
+
+def test_accepts_extra_config_keys_and_new_platforms(tmp_path: Path) -> None:
+    path = tmp_path / "requirements.yaml"
+    path.write_text(
+        "version: 1\nprefix: ./venv\ncomment: metadata\nplatforms: [win-arm64]\n"
+        "dependencies: [{conda: numpy, comment: ignored}]\n",
+    )
+    parsed = parse_requirements(path)
+    assert parsed.platforms == ["win-arm64"]
+    assert set(parsed.requirements) == {"numpy"}
+
+
+@pytest.mark.parametrize(
+    ("filename", "content", "expected"),
+    [
+        ("requirements.yaml", "[]\n", "configuration"),
+        ("requirements.yaml", "optional_dependencies: []\n", "optional_dependencies"),
+        ("requirements.yaml", "dependencies: {conda: numpy}\n", "dependencies"),
+        ("requirements.yaml", "local_dependencies: 7\n", "local_dependencies"),
+        ("requirements.yaml", "includes: hello\n", "includes"),
+        ("requirements.yaml", "channels: conda-forge\n", "channels"),
+        ("requirements.yaml", "platforms: {}\n", "platforms"),
+        (
+            "pyproject.toml",
+            "[tool.unidep]\noptional_dependencies = []\n",
+            "optional_dependencies",
+        ),
+        ("pyproject.toml", "[tool]\nunidep = []\n", "configuration"),
+        ("pyproject.toml", "tool = []\n", "[tool]"),
+        ("pyproject.toml", "project = []\n[tool.unidep]\n", "[project]"),
+        (
+            "pyproject.toml",
+            "[project]\ndependencies = 7\n[tool.unidep]\n",
+            "[project].dependencies",
+        ),
+    ],
+)
+def test_malformed_config_types_raise_path_qualified_value_errors(
+    tmp_path: Path,
+    filename: str,
+    content: str,
+    expected: str,
+) -> None:
+    path = tmp_path / filename
+    path.write_text(content)
+    with pytest.raises(ValueError, match="must be a") as error:
+        parse_requirements(path)
+    assert str(path) in str(error.value)
+    assert expected in str(error.value)
+
+
+def test_null_optional_groups_are_treated_as_absent(tmp_path: Path) -> None:
+    path = tmp_path / "requirements.yaml"
+    path.write_text("dependencies: [numpy]\noptional_dependencies: null\n")
+    parsed = parse_requirements(path, extras="*")
+    assert "numpy" in parsed.requirements
+    assert not parsed.optional_dependencies
+
+
+def test_directory_discovers_malformed_toml_tool_table(tmp_path: Path) -> None:
+    path = tmp_path / "pyproject.toml"
+    path.write_text("tool = []\n")
+    with pytest.raises(
+        ValueError,
+        match=r"\[tool\].*pyproject.toml.*must be a mapping",
+    ):
+        parse_requirements(tmp_path)
+
+
+def test_doctor_reports_invalid_optional_dependencies_mapping(tmp_path: Path) -> None:
+    path = tmp_path / "requirements.yaml"
+    path.write_text("optional_dependencies: []\n")
+    (finding,) = _check_project_local_dependencies(tmp_path)
+    assert finding.code == "project-local-dependency-scan-failed"
+    assert finding.details is not None
+    assert "`optional_dependencies`" in finding.details
+    assert str(path) in finding.details
