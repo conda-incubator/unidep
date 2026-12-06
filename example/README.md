@@ -63,10 +63,11 @@ This would be the same as running `unidep merge --name myenv --verbose`:
 📄 Parsing `pyproject_toml_project/pyproject.toml`
 📄 Parsing `../hatch_project[test]` from `local_dependencies`
 📄 Parsing `pyproject_toml_project/../hatch_project/requirements.yaml[test]`
-📄 Moving `test` optional dependencies to main dependencies for `pyproject_toml_project/../hatch_project/requirements.yaml[test]`
 📄 Parsing `setup_py_project/requirements.yaml`
 📄 Parsing `../setuptools_project` from `local_dependencies`
 📄 Parsing `setup_py_project/../setuptools_project/requirements.yaml`
+📄 Parsing `../hatch_project[test]` from `local_dependencies`
+📄 Parsing `setup_py_project/../setuptools_project/../hatch_project/requirements.yaml[test]`
 📄 Parsing `setuptools_project/requirements.yaml`
 📝 Generating environment file at `environment.yaml`
 📝 Environment file generated successfully.

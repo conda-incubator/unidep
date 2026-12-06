@@ -61,9 +61,8 @@ def test_circular_local_dependencies(
     # Only convert r1 to toml, not r2, because we want to test that
     with pytest.warns(DeprecationWarning, match="is deprecated since 0.42.0"):
         requirements = parse_requirements(r1, r2, verbose=False)
-    # Both will be duplicated because of the circular dependency
-    # but `resolve_conflicts` will remove the duplicates
-    assert len(requirements.requirements["adaptive"]) == 4
+    # Each project contributes its base requirements only once, even in a cycle.
+    assert len(requirements.requirements["adaptive"]) == 2
     assert len(requirements.requirements["adaptive-scheduler"]) == 2
     resolved = resolve_conflicts(requirements.requirements, requirements.platforms)
     assert len(resolved["adaptive"]) == 1

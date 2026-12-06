@@ -16,6 +16,7 @@ from unidep._conflicts import (
     extract_version_operator,
 )
 from unidep.platform_definitions import PLATFORM_SELECTOR_MAP, CondaPip, Platform, Spec
+from unidep.utils import split_pip_marker
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
@@ -36,6 +37,7 @@ class SourceRequirement:
     extras: tuple[str, ...]
     declared_platforms: tuple[Platform, ...] | None
     origin: DependencyOrigin
+    marker: str = ""
 
 
 @dataclass(frozen=True)
@@ -50,10 +52,9 @@ class MergedSourceCandidate:
 
 @dataclass(frozen=True)
 class PlatformCandidates:
-    family_key: FamilyKey
     platform: TargetPlatform
     conda: MergedSourceCandidate | None
-    pip: MergedSourceCandidate | None
+    pip: list[MergedSourceCandidate]
 
 
 def _operator_order_key(constraint: str) -> tuple[int, str]:
@@ -142,7 +143,7 @@ def _candidate_to_text(candidate: MergedSourceCandidate) -> str:
 def _merge_pin_strings(
     requirements: list[SourceRequirement],
     *,
-    allow_unsatisfiable_fallback: bool,
+    which: CondaPip,
 ) -> str | None:
     pinned = [req.spec.pin for req in requirements if req.spec.pin is not None]
     if not pinned:
@@ -150,14 +151,13 @@ def _merge_pin_strings(
     unique = list(dict.fromkeys(pinned))
     if len(unique) == 1:
         return unique[0]
-    if allow_unsatisfiable_fallback:
+    if which == "pip":
         exact_pinnings = [
-            pin for pin in unique if _exact_pinning_version_text(pin) is not None
+            pin for pin in unique if extract_version_operator(pin) in {"=", "==", "==="}
         ]
-        distinct_exact_versions = {
-            cast("str", _exact_pinning_version_text(pin)) for pin in exact_pinnings
-        }
-        if len(distinct_exact_versions) > 1:
+        if len(exact_pinnings) > 1 and not _joined_pinnings_are_safely_satisfiable(
+            exact_pinnings,
+        ):
             pinnings_str = ", ".join(exact_pinnings)
             msg = (
                 "Multiple exact version pinnings found: "
@@ -165,10 +165,14 @@ def _merge_pin_strings(
             )
             raise VersionConflictError(msg)
     try:
-        merged = combine_version_pinnings(unique, name=requirements[0].base_name)
+        merged = combine_version_pinnings(
+            unique,
+            name=requirements[0].base_name,
+            which=which,
+        )
         return _canonicalize_joined_pinnings([merged])
     except VersionConflictError:
-        if allow_unsatisfiable_fallback and _joined_pinnings_are_safely_satisfiable(
+        if which == "pip" and _joined_pinnings_are_safely_satisfiable(
             unique,
         ):
             return _canonicalize_joined_pinnings(unique)
@@ -185,6 +189,8 @@ def _bump_release_prefix(release: tuple[int, ...], prefix_len: int) -> str:
 def _normalize_pinning_token_for_satisfiability(  # noqa: PLR0911
     pinning: str,
 ) -> list[str] | None:
+    if extract_version_operator(pinning) == "=":
+        pinning = f"={pinning}"
     try:
         specifier = Specifier(pinning)
     except InvalidSpecifier:
@@ -225,13 +231,6 @@ def _parse_supported_pinning(pinning: str) -> tuple[str, Version]:
     return operator, Version(version_text)
 
 
-def _exact_pinning_version_text(pinning: str) -> str | None:
-    operator = extract_version_operator(pinning)
-    if operator not in {"==", "===", "="}:
-        return None
-    return pinning[len(operator) :].strip()
-
-
 def _stricter_lower_bound(
     current: tuple[Version, bool] | None,
     candidate: tuple[Version, bool],
@@ -269,7 +268,8 @@ def _normalized_pinnings_are_satisfiable(  # noqa: PLR0911, PLR0912
     for pinning in pinnings:
         operator, parsed_version = _parse_supported_pinning(pinning)
         if operator == "=":
-            assert exact is None or exact == parsed_version
+            if exact is not None and exact != parsed_version:
+                return False
             exact = parsed_version
         elif operator == "!=":
             excluded.add(parsed_version)
@@ -283,7 +283,7 @@ def _normalized_pinnings_are_satisfiable(  # noqa: PLR0911, PLR0912
             upper = _stricter_upper_bound(upper, (parsed_version, True))
 
     if exact is not None:
-        if exact in excluded:
+        if exact in excluded or Version(exact.public) in excluded:
             return False
         if lower is not None and (
             exact < lower[0] or (exact == lower[0] and not lower[1])
@@ -321,23 +321,17 @@ def _merge_source_requirements(
     source: CondaPip,
     requirements: list[SourceRequirement],
 ) -> MergedSourceCandidate:
-    requirements = list(requirements)
+    pin = _merge_pin_strings(requirements, which=source)
     if source == "pip":
         extras = tuple(
             sorted({extra for req in requirements for extra in req.extras}),
         )
-        pin = _merge_pin_strings(
-            requirements,
-            allow_unsatisfiable_fallback=True,
-        )
         name = _build_pip_name(requirements[0].base_name, extras)
+        if marker := requirements[0].marker:
+            pin = f"{pin or ''} ; {marker}".lstrip()
         spec = Spec(name=name, which="pip", pin=pin)
         normalized_name = requirements[0].normalized_name
     else:
-        pin = _merge_pin_strings(
-            requirements,
-            allow_unsatisfiable_fallback=False,
-        )
         spec = Spec(name=requirements[0].spec.name, which="conda", pin=pin)
         normalized_name = requirements[0].normalized_name
     return MergedSourceCandidate(
@@ -366,7 +360,12 @@ def _source_requirement_from_spec(
     origin: DependencyOrigin,
     declared_platforms: tuple[Platform, ...] | None,
 ) -> SourceRequirement:
+    normalized_name: str
+    marker = ""
     if spec.which == "pip":
+        if spec.pin:
+            pin, marker = split_pip_marker(spec.pin)
+            spec = spec._replace(pin=pin or None)
         base_name, extras = _parse_pip_name(spec.name)
         normalized_name = canonicalize_name(base_name)
     else:
@@ -382,6 +381,7 @@ def _source_requirement_from_spec(
         extras=extras,
         declared_platforms=declared_platforms,
         origin=origin,
+        marker=marker,
     )
 
 
@@ -408,64 +408,88 @@ def _entry_targets(
     return tuple(declared), targets
 
 
+def _family_components(keys: list[FamilyKey]) -> dict[FamilyKey, FamilyKey]:
+    """Join families transitively by same-source package names."""
+    parent = {key: key for key in keys}
+    by_name: dict[tuple[int, str], FamilyKey] = {}
+
+    def _root(key: FamilyKey) -> FamilyKey:
+        while key != parent[key]:
+            parent[key] = parent[parent[key]]
+            key = parent[key]
+        return key
+
+    for key in parent:
+        for source, name in enumerate(key):
+            if name is not None:
+                neighbor = by_name.setdefault((source, name), key)
+                parent[_root(key)] = _root(neighbor)
+    return {key: _root(key) for key in parent}
+
+
+def _split_ambiguous_family(
+    requirements: list[SourceRequirement],
+) -> Iterable[list[SourceRequirement]]:
+    # Multiple active names for the same package manager aren't interchangeable.
+    # Keep their original declarations for the existing final collision checks.
+    names = {(req.source, req.normalized_name) for req in requirements}
+    if len(names) == len({source for source, _name in names}):
+        return [requirements]
+    by_original_family: dict[FamilyKey, list[SourceRequirement]] = {}
+    for req in requirements:
+        by_original_family.setdefault(req.family_key, []).append(req)
+    return by_original_family.values()
+
+
 def _build_platform_candidates(
     entries: Sequence[DependencyEntry],
     platforms: Sequence[Platform] | None = None,
-) -> list[PlatformCandidates]:
+    *,
+    pip_only: bool = False,
+) -> Iterable[PlatformCandidates]:
     target_platforms = _collect_target_platforms(entries, platforms)
-    grouped: dict[
-        FamilyKey,
-        dict[TargetPlatform, dict[CondaPip, list[SourceRequirement]]],
-    ] = {}
-    for entry in entries:
-        family_key = _entry_family_key(entry)
+    keys = [_entry_family_key(entry) for entry in entries]
+    components = _family_components(keys)
+    grouped: dict[tuple[FamilyKey, TargetPlatform], list[SourceRequirement]] = {}
+    for entry, family_key in zip(entries, keys):
         for spec in (entry.conda, entry.pip):
-            if spec is None:
+            if spec is None or (pip_only and spec.which == "conda"):
                 continue
             declared_platforms, targets = _entry_targets(
                 spec,
                 target_platforms=target_platforms,
             )
-            source_requirement = _source_requirement_from_spec(
+            requirement = _source_requirement_from_spec(
                 spec,
                 family_key=family_key,
                 origin=entry.origin,
                 declared_platforms=declared_platforms,
             )
             for platform in targets:
-                grouped.setdefault(family_key, {}).setdefault(platform, {}).setdefault(
-                    spec.which,
-                    [],
-                ).append(source_requirement)
+                key = (components[family_key], platform)
+                grouped.setdefault(key, []).append(requirement)
 
-    result: list[PlatformCandidates] = []
-    for family_key, platform_data in grouped.items():
-        for platform, source_lists in sorted(platform_data.items()):
-            conda = None
-            pip = None
-            if source_lists.get("conda"):
-                conda = _merge_source_requirements("conda", source_lists["conda"])
-            if source_lists.get("pip"):
-                pip = _merge_source_requirements("pip", source_lists["pip"])
-            result.append(
-                PlatformCandidates(
-                    family_key=family_key,
-                    platform=platform,
-                    conda=conda,
-                    pip=pip,
-                ),
+    for (_family, platform), requirements in grouped.items():
+        for group in _split_ambiguous_family(requirements):
+            conda = [req for req in group if req.source == "conda"]
+            pip_by_marker: dict[str, list[SourceRequirement]] = {}
+            for req in group:
+                if req.source == "pip":
+                    pip_by_marker.setdefault(req.marker, []).append(req)
+            yield PlatformCandidates(
+                platform=platform,
+                conda=_merge_source_requirements("conda", conda) if conda else None,
+                pip=[
+                    _merge_source_requirements("pip", reqs)
+                    for reqs in pip_by_marker.values()
+                ],
             )
-    return result
 
 
 def _choose_by_precedence(
-    conda: MergedSourceCandidate | None,
-    pip: MergedSourceCandidate | None,
-) -> MergedSourceCandidate | None:
-    if conda is None:
-        return pip
-    if pip is None:
-        return conda
+    conda: MergedSourceCandidate,
+    pip: MergedSourceCandidate,
+) -> MergedSourceCandidate:
     if _candidate_has_pip_extras(pip):
         return pip
     conda_pinned = _spec_is_pinned(conda.spec)
@@ -480,27 +504,25 @@ def _choose_by_precedence(
     return conda
 
 
-def _select_conda_like_candidate(
-    platform_candidates: PlatformCandidates,
-) -> MergedSourceCandidate | None:
-    return _choose_by_precedence(
-        platform_candidates.conda,
-        platform_candidates.pip,
-    )
-
-
-def _select_pip_candidate(
-    platform_candidates: PlatformCandidates,
-) -> MergedSourceCandidate | None:
-    if platform_candidates.pip is None:
-        return None
-    return platform_candidates.pip
-
-
-def _final_identity(candidate: MergedSourceCandidate) -> str:
-    if candidate.source == "conda":
-        return candidate.spec.name
-    return candidate.normalized_name
+def _select_platform_candidates(
+    candidates: PlatformCandidates,
+) -> list[MergedSourceCandidate]:
+    conda = candidates.conda
+    if conda is None:
+        return candidates.pip
+    pip_winners = [
+        pip for pip in candidates.pip if _choose_by_precedence(conda, pip) is pip
+    ]
+    if not pip_winners:
+        return [conda]
+    if len(pip_winners) != len(candidates.pip):
+        msg = (
+            f"Cannot select one installer for '{conda.normalized_name}' on "
+            f"'{candidates.platform}': the marker-scoped alternatives select "
+            "both Conda and Pip. Make the sources or marker scopes consistent."
+        )
+        raise ValueError(msg)
+    return pip_winners
 
 
 def _merge_candidate_group(
@@ -561,50 +583,44 @@ def _resolve_final_collisions(
     for platform, candidates in selected.items():
         by_identity: dict[str, list[MergedSourceCandidate]] = {}
         for candidate in candidates:
-            by_identity.setdefault(_final_identity(candidate), []).append(candidate)
+            by_identity.setdefault(candidate.normalized_name, []).append(candidate)
         resolved_candidates: list[MergedSourceCandidate] = []
         for identity, group in sorted(by_identity.items()):
             if len(group) == 1:
                 resolved_candidates.append(group[0])
                 continue
-            by_source: dict[CondaPip, list[MergedSourceCandidate]] = {}
+            by_source: dict[tuple[CondaPip, str], list[MergedSourceCandidate]] = {}
             for candidate in group:
-                by_source.setdefault(candidate.source, []).append(candidate)
+                by_source.setdefault(
+                    (candidate.source, candidate.requirements[0].marker),
+                    [],
+                ).append(candidate)
             merged_group = [
                 _merge_candidate_group(source_candidates)
-                for _source, source_candidates in sorted(by_source.items())
+                for source_candidates in by_source.values()
             ]
-            sources = {candidate.source for candidate in merged_group}
-            if len(sources) > 1 and not _can_reconcile_cross_source_collision(
-                merged_group,
+            conda = next(
+                (
+                    candidate
+                    for candidate in merged_group
+                    if candidate.source == "conda"
+                ),
+                None,
+            )
+            pip = [candidate for candidate in merged_group if candidate.source == "pip"]
+            if (
+                conda is not None
+                and pip
+                and not _can_reconcile_cross_source_collision(merged_group)
             ):
                 _raise_final_collision(
                     platform=platform,
                     identity=identity,
                     candidates=merged_group,
                 )
-            if len(sources) > 1:
-                conda = next(
-                    (
-                        candidate
-                        for candidate in merged_group
-                        if candidate.source == "conda"
-                    ),
-                    None,
-                )
-                pip = next(
-                    (
-                        candidate
-                        for candidate in merged_group
-                        if candidate.source == "pip"
-                    ),
-                    None,
-                )
-                winner = _choose_by_precedence(conda, pip)
-                assert winner is not None
-                resolved_candidates.append(winner)
-                continue
-            resolved_candidates.append(merged_group[0])
+            resolved_candidates.extend(
+                _select_platform_candidates(PlatformCandidates(platform, conda, pip)),
+            )
         resolved[platform] = resolved_candidates
     return resolved
 
@@ -614,10 +630,10 @@ def select_conda_like_requirements(
     platforms: Sequence[Platform] | None = None,
 ) -> dict[TargetPlatform, list[MergedSourceCandidate]]:
     selected: dict[TargetPlatform, list[MergedSourceCandidate]] = {}
-    for platform_candidates in _build_platform_candidates(entries, platforms):
-        candidate = _select_conda_like_candidate(platform_candidates)
-        assert candidate is not None
-        selected.setdefault(platform_candidates.platform, []).append(candidate)
+    for candidates in _build_platform_candidates(entries, platforms):
+        selected.setdefault(candidates.platform, []).extend(
+            _select_platform_candidates(candidates),
+        )
     return _resolve_final_collisions(selected)
 
 
@@ -626,11 +642,8 @@ def select_pip_requirements(
     platforms: Sequence[Platform] | None = None,
 ) -> dict[TargetPlatform, list[MergedSourceCandidate]]:
     selected: dict[TargetPlatform, list[MergedSourceCandidate]] = {}
-    for platform_candidates in _build_platform_candidates(entries, platforms):
-        candidate = _select_pip_candidate(platform_candidates)
-        if candidate is None:
-            continue
-        selected.setdefault(platform_candidates.platform, []).append(candidate)
+    for candidates in _build_platform_candidates(entries, platforms, pip_only=True):
+        selected.setdefault(candidates.platform, []).extend(candidates.pip)
     return _resolve_final_collisions(selected)
 
 

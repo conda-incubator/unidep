@@ -11,6 +11,7 @@ import yaml
 
 from unidep._conda_env import CondaEnvironmentSpec, write_conda_environment_file
 from unidep._dependencies_parsing import _collect_pip_indices, parse_requirements
+from unidep._pip_indices import build_pip_index_arguments
 
 
 class TestPipIndicesParsing:
@@ -302,42 +303,29 @@ class TestPipCommandConstruction:
     """Test construction of pip install commands with indices."""
 
     def test_build_pip_command_with_indices(self) -> None:
-        """Test building pip install command with index URLs."""
-        pip_indices = [
+        """The first URL replaces the default index; the rest are extra."""
+        urls = [
+            "https://private.example/simple/",
             "https://pypi.org/simple/",
-            "https://private.company.com/simple/",
+            "https://mirror.example/simple/",
         ]
-
-        # Verify the logic: first index is primary, rest are extra
-        assert pip_indices[0] == "https://pypi.org/simple/"  # Primary
-        assert pip_indices[1] == "https://private.company.com/simple/"  # Extra
+        assert build_pip_index_arguments(urls) == [
+            "--index-url",
+            urls[0],
+            "--extra-index-url",
+            urls[1],
+            "--extra-index-url",
+            urls[2],
+        ]
 
     def test_build_pip_command_without_indices(self) -> None:
-        """Test building pip install command without custom indices."""
-        pip_indices: list[str] = []
-
-        assert len(pip_indices) == 0
+        """Do not override installer defaults when no index is configured."""
+        assert build_pip_index_arguments([]) == []
 
     def test_build_pip_command_single_index(self) -> None:
-        """Test building pip install command with single index."""
-        pip_indices = ["https://custom.pypi.org/simple/"]
-
-        assert len(pip_indices) == 1
-        assert pip_indices[0] == "https://custom.pypi.org/simple/"
-
-    def test_uv_compatibility(self) -> None:
-        """Test that index flags are compatible with uv."""
-        # uv uses the same --index-url and --extra-index-url flags as pip
-        pip_indices = [
-            "https://pypi.org/simple/",
-            "https://test.pypi.org/simple/",
-        ]
-
-        # Both pip and uv support these flags
-        pip_args = ["--index-url", pip_indices[0]]
-        uv_args = ["--index-url", pip_indices[0]]
-
-        assert pip_args == uv_args  # Same flags for both
+        """Do not automatically append PyPI to a custom index."""
+        url = "https://private.example/simple/"
+        assert build_pip_index_arguments([url]) == ["--index-url", url]
 
 
 class TestEdgeCases:
