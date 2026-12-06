@@ -365,6 +365,7 @@ def test_optional_requirements_include_inherits_root_override(
     ("platforms", "expected"),
     [
         (None, {"pytest", "pywin32"}),
+        ([], {"pytest", "pywin32"}),
         (["linux-64"], {"pytest"}),
         (["win-64"], {"pywin32"}),
     ],
@@ -389,7 +390,14 @@ def test_optional_include_platforms_are_inferred_unless_explicitly_filtered(
         include_local_dependencies=True,
         platforms=platforms,
     )
-    assert {Requirement(dep).name for dep in deps.extras["dev"]} == expected
+    requirements = {req.name: req for req in map(Requirement, deps.extras["dev"])}
+    assert set(requirements) == expected
+    if not platforms:
+        marker = requirements["pytest"].marker
+        assert marker is not None
+        assert not marker.evaluate(
+            {"sys_platform": "linux", "platform_machine": "aarch64"},
+        )
 
 
 def test_pip_export_preserves_marked_direct_url_without_space_after_at(

@@ -3693,3 +3693,35 @@ def test_pixi_selected_root_extra_cannot_skip_base_local_dependency(
     app.write_text(app.read_text() + "local_dependencies: [../lib]\n")
     data = _generate_and_load(tmp_path / "pixi.toml", Path(f"{app}[dev]"), other)
     assert "lib" in data["environments"]["default"]
+
+
+@pytest.mark.parametrize("other_needs_vendor", [False, True])
+def test_pixi_child_inherits_selected_extra_override_without_leaking_to_other_root(
+    tmp_path: Path,
+    *,
+    other_needs_vendor: bool,
+) -> None:
+    app, other = _setup_app_lib_other(
+        tmp_path,
+        "- ../lib\n- {local: ../vendor, use: skip}\n",
+    )
+    child = tmp_path / "lib" / "requirements.yaml"
+    child.write_text(child.read_text() + "local_dependencies: [../vendor]\n")
+    (tmp_path / "vendor").mkdir()
+    vendor = _write_file(
+        tmp_path / "vendor" / "requirements.yaml",
+        "dependencies: [zlib]\n",
+    )
+    if other_needs_vendor:
+        other.write_text(other.read_text() + "local_dependencies: [../vendor]\n")
+
+    app = Path(f"{app}[dev]")
+    graph = _discover_local_dependency_graph([app, other]).graph
+    assert not graph[PathWithExtras(child, [])]
+    assert graph[PathWithExtras(other, [])] == (
+        [PathWithExtras(vendor, [])] if other_needs_vendor else []
+    )
+    data = _generate_and_load(tmp_path / "pixi.toml", app, other)
+    default = data["environments"]["default"]
+    assert {"app", "lib", "other"}.issubset(default)
+    assert ("vendor" in default) == other_needs_vendor

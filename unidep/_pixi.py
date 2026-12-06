@@ -343,10 +343,10 @@ def _discover_local_dependency_graph(
     optional_group_unmanaged_graph: dict[PathWithExtras, dict[str, list[Path]]] = {}
     seen: set[PathWithExtras] = set()
     roots_set = set(roots)
-    queue = deque(roots)
+    queue = deque((root, local_dependency_overrides) for root in roots)
 
     while queue:
-        node = queue.popleft()
+        node, node_overrides = queue.popleft()
         if node in seen:
             continue
         seen.add(node)
@@ -359,8 +359,7 @@ def _discover_local_dependency_graph(
             data,
             data.get("optional_dependencies", {}) if is_root else selected_groups,
             base_dir=node.path.parent,
-            overrides=local_dependency_overrides,
-            is_nested=not is_root,
+            overrides=node_overrides,
         )
         direct_nodes: list[PathWithExtras] = []
         direct_unmanaged_nodes: list[Path] = []
@@ -385,7 +384,7 @@ def _discover_local_dependency_graph(
                 child = requirements_dep_file.canonicalized()
                 nodes.append(child)
                 if child not in seen:
-                    queue.append(child)
+                    queue.append((child, scope.overrides))
             if group is None or group in selected_groups:
                 direct_nodes.extend(nodes)
                 direct_unmanaged_nodes.extend(unmanaged_nodes)

@@ -511,7 +511,6 @@ def _update_data_structures(
         optional_groups,
         base_dir=path.parent,
         overrides=local_dependency_overrides,
-        is_nested=is_nested,
         include_base=include_base,
     ):
         if root_local_scopes is not None:
@@ -619,14 +618,10 @@ def _scoped_local_dependencies(
     *,
     base_dir: Path,
     overrides: dict[Path, LocalDependency],
-    is_nested: bool,
     include_base: bool = True,
 ) -> Iterator[tuple[str | None, _LocalDependencyScope]]:
-    """Resolve the base first, isolating each root extra's local overrides."""
+    """Resolve the base first, isolating each extra's local overrides."""
     base = get_local_dependencies(data) if include_base else []
-    if is_nested:
-        for deps in optional_groups.values():
-            base.extend(_optional_local_dependencies(deps))
     yield (
         None,
         _LocalDependencyScope(
@@ -634,20 +629,19 @@ def _scoped_local_dependencies(
             overrides,
         ),
     )
-    if not is_nested:
-        for group, deps in optional_groups.items():
-            group_overrides = overrides.copy()
-            yield (
-                group,
-                _LocalDependencyScope(
-                    _effective_local_dependencies(
-                        _optional_local_dependencies(deps),
-                        base_dir=base_dir,
-                        overrides=group_overrides,
-                    ),
-                    group_overrides,
+    for group, deps in optional_groups.items():
+        group_overrides = overrides.copy()
+        yield (
+            group,
+            _LocalDependencyScope(
+                _effective_local_dependencies(
+                    _optional_local_dependencies(deps),
+                    base_dir=base_dir,
+                    overrides=group_overrides,
                 ),
-            )
+                group_overrides,
+            ),
+        )
 
 
 def _add_local_dependencies(
@@ -976,7 +970,6 @@ def _extract_local_dependencies(  # noqa: PLR0912
     raise_if_missing: bool = True,
     warn_non_managed: bool = True,
     local_dependency_overrides: dict[Path, LocalDependency],
-    is_nested: bool = False,
 ) -> None:
     key = path_with_extras.resolved()
     if key in processed:
@@ -990,7 +983,6 @@ def _extract_local_dependencies(  # noqa: PLR0912
         _selected_optional_groups(data, extras),
         base_dir=path.parent,
         overrides=local_dependency_overrides,
-        is_nested=is_nested,
     )
     for effective_local_dep, overrides in (
         (dep, scope.overrides)
@@ -1074,7 +1066,6 @@ def _extract_local_dependencies(  # noqa: PLR0912
             raise_if_missing=raise_if_missing,
             warn_non_managed=warn_non_managed,
             local_dependency_overrides=overrides,
-            is_nested=True,
         )
 
 

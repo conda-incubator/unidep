@@ -479,3 +479,36 @@ def test_repeated_child_keeps_each_selected_extra_and_selector(
     assert parse_local_dependencies(root, check_pip_installable=False) == {
         tmp_path: [tmp_path / "child", tmp_path / "helper"],
     }
+
+
+@pytest.mark.parametrize("use", ["skip", "pypi", "local"])
+def test_nested_extra_keeps_base_local_dependency(tmp_path: Path, use: str) -> None:
+    for name in ("child", "lib", "helper"):
+        directory = tmp_path / name
+        directory.mkdir()
+        (directory / "requirements.yaml").write_text(f"dependencies: [{name}-dep]\n")
+    target = "helper" if use == "local" else "lib"
+    (tmp_path / "child" / "requirements.yaml").write_text(
+        "dependencies: [child-dep]\n"
+        "local_dependencies: [../lib]\n"
+        "optional_dependencies:\n"
+        f"  dev: [{{local: ../{target}, use: {use}, pypi: remote-lib>=2}}]\n",
+    )
+    root = tmp_path / "requirements.yaml"
+    root.write_text("local_dependencies: ['./child[dev]']\n")
+
+    expected_packages = {"child-dep", "lib-dep"}
+    expected_paths = [tmp_path / "child", tmp_path / "lib"]
+    if use == "local":
+        expected_packages.add("helper-dep")
+        expected_paths.append(tmp_path / "helper")
+    elif use == "pypi":
+        expected_packages.add("remote-lib")
+    parsed = parse_requirements(root)
+    assert set(parsed.requirements) == expected_packages
+    assert not parsed.optional_dependencies
+    if use == "pypi":
+        assert [spec.which for spec in parsed.requirements["remote-lib"]] == ["pip"]
+    assert parse_local_dependencies(root, check_pip_installable=False) == {
+        tmp_path: sorted(expected_paths),
+    }

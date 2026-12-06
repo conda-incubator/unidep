@@ -190,7 +190,7 @@ def get_python_dependencies(
         )
         entries = list(entries)
         group_platforms = requirements.platforms
-        if platforms is not None:
+        if platforms:
             group_platforms = platforms
         if includes:
             included = _parse_requirements_internal(
@@ -205,7 +205,7 @@ def get_python_dependencies(
             entries.extend(included.dependency_entries)
             for optional_entries in included.optional_dependency_entries.values():
                 entries.extend(optional_entries)
-            if platforms is None:
+            if not platforms:
                 group_platforms = sorted(set(group_platforms) | set(included.platforms))
         # Parse only implicit fallbacks; `use: pypi` is already handled.
         _add_dependencies(
