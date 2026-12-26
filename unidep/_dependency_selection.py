@@ -142,6 +142,26 @@ def _candidate_to_text(candidate: MergedSourceCandidate) -> str:
     return f"{candidate.source}: {rendered} ({origins})"
 
 
+def _matches_pinned_local_version(pinnings: list[str]) -> bool | None:
+    """Check a fixed local build against pip constraints using PEP 440 matching."""
+    if not any("+" in pin for pin in pinnings):
+        return None
+    specs = []
+    for pinning in pinnings:
+        for token in pinning.split(","):
+            pin = token.strip()
+            if extract_version_operator(pin) == "=":
+                pin = f"={pin}"
+            try:
+                specs.append(Specifier(pin))
+            except InvalidSpecifier:
+                return None
+    for spec in specs:
+        if spec.operator == "==" and "+" in spec.version:
+            return all(s.contains(spec.version, prereleases=True) for s in specs)
+    return None
+
+
 def _merge_pin_strings(
     requirements: list[SourceRequirement],
     *,
@@ -154,6 +174,15 @@ def _merge_pin_strings(
     if len(unique) == 1:
         return unique[0]
     if which == "pip":
+        local_match = _matches_pinned_local_version(unique)
+        if local_match is not None:
+            if not local_match:
+                msg = (
+                    "Contradictory version pinnings found for "
+                    f"`{requirements[0].base_name}`: {', '.join(unique)}"
+                )
+                raise VersionConflictError(msg)
+            return _canonicalize_joined_pinnings(unique)
         exact_pinnings = [
             pin for pin in unique if extract_version_operator(pin) in {"=", "==", "==="}
         ]
