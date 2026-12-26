@@ -525,6 +525,53 @@ def test_scoped_pip_precedence_rejects_a_mix_of_installers(tmp_path: Path) -> No
         create_conda_env_specification(parsed.dependency_entries, [], parsed.platforms)
 
 
+@pytest.mark.parametrize("public_pin", ["==2.5.1", "=2.5.1", "<=2.5.1"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_pip_local_build_matches_public_pin(
+    tmp_path: Path,
+    public_pin: str,
+    *,
+    reverse: bool,
+) -> None:
+    pins = [public_pin, "==2.5.1+cpu"]
+    if reverse:
+        pins.reverse()
+    parsed = parse_requirements(
+        _write_requirements(
+            tmp_path,
+            f"""\
+        dependencies:
+          - pip: torch {pins[0]}
+          - pip: torch {pins[1]}
+        """,
+        ),
+    )
+    (dependency,) = filter_python_dependencies(parsed.dependency_entries)
+    specifier = Requirement(dependency).specifier
+    assert specifier.contains("2.5.1+cpu")
+    assert not specifier.contains("2.5.1")
+    assert not specifier.contains("2.5.1+cuda")
+
+
+@pytest.mark.parametrize(
+    "other",
+    ["==2.5.1+cuda", ">2.5.1", "!=2.5.1", "@ file:///pkg+test.whl"],
+)
+def test_pip_local_build_rejects_conflicting_pin(tmp_path: Path, other: str) -> None:
+    parsed = parse_requirements(
+        _write_requirements(
+            tmp_path,
+            f"""\
+        dependencies:
+          - pip: torch ==2.5.1+cpu
+          - pip: torch {other}
+        """,
+        ),
+    )
+    with pytest.raises(VersionConflictError):
+        filter_python_dependencies(parsed.dependency_entries)
+
+
 @pytest.mark.parametrize("equality", ["=2.5.1", "==2.5.*"])
 def test_pip_equality_does_not_drop_excluded_local_build(
     tmp_path: Path,
